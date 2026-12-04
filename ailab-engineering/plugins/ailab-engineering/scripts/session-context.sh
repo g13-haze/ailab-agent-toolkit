@@ -68,7 +68,9 @@ if GF="$(grant_file "$SID")" && [[ -f "$GF" ]]; then
   else
     echo "Owner authorizations for this session (from the owner's own prompt; do not ask again for these, everything else still needs the owner):"
     while IFS=$'\t' read -r _ gt gb gw go gr _; do
-      echo "- $go in $gt on branch $gb, task ${gw}${gr:+, push to remote $gr}"
+      if [[ "$gt" == - ]]; then echo "- $go (this session)"
+      else echo "- $go in $gt on branch $gb, task ${gw/#-/any}${gr:+, push to remote $gr}"
+      fi
     done < <(head -n 10 -- "$GF") | cap 10 300
   fi
 fi

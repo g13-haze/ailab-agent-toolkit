@@ -10,7 +10,7 @@ A collection of plugins, skills, and engineering tools for AI coding agents.
 
 ## Plugins
 
-A.I. Lab Engineering Plugin — coming soon.
+[A.I. Lab Engineering Plugin v0.2.3](./ailab-engineering/)
 
 ## Engineering Principles
 

@@ -108,10 +108,11 @@ strip_comments() {
 }
 
 SAN="$(join_continuations "$(strip_comments "$(strip_heredocs "$CMD")")")"
-FLAT="$(printf '%s' "$SAN" | tr '\n' ';' | tr -s ' \t' '  ' | sed -E \
-  -e "s/(^|[[:space:]])(-m|--message|-F|--file)(=|[[:space:]]+)\"([^\"\$\`]|\\\$[^(\"\`])*\"/\1\2 \"MSG\"/g" \
-  -e "s/(^|[[:space:]])(-m|--message|-F|--file)(=|[[:space:]]+)'[^']*'/\1\2 'MSG'/g" \
-  -e "s/((^|[;&|(])[[:space:]]*(echo|printf)([[:space:]]+-[a-zA-Z]+)*[[:space:]]+)(\"([^\"\$\`]|\\\$[^(\"\`])*\"|'[^']*')/\1STR/g")"
+# FLAT: the command on one line. 0.2.3: the quoted value of -m/--message/-F/--file (MSG)
+# and the first quoted argument of echo/printf (STR) are blanked further down by
+# quoted_view. The 0.2.0 seds matched them from inside other strings too, which hid what
+# followed: `grep -n 'commit -m "' f; rm -rf x; echo "done"`.
+FLAT="$(printf '%s' "$SAN" | tr '\n' ';' | tr -s ' \t' '  ')"
 
 B='(^|[[:space:];&|(`!{"'"'"'])'          # start-of-command boundary (also inside bash -c "...")
 E='([[:space:];&|)`"'"'"']|$)'            # end-of-token boundary
@@ -127,31 +128,192 @@ hasi() { printf '%s' "$FLAT" | grep -Eiq -- "$1"; }
 # (grep patterns, PR titles and bodies, commit messages) and are blanked, unless
 # they are the script of `sh -c` / `eval` or contain a command substitution,
 # which executes. Single quoted words are unquoted, so `"gh" pr merge` is still seen.
-PUB="$(printf '%s' "$FLAT" | sed -E \
-  -e "s/\"([^\"[:space:];&|\`]+)\"/\1/g" \
-  -e "s/'([^'[:space:];&|]+)'/\1/g" \
-  -e "s/((^|[[:space:]])(-[a-zA-Z]*c|eval)[[:space:]]+)\"([^\"]*)\"/\1\x01\4\x01/g" \
-  -e "s/((^|[[:space:]])(-[a-zA-Z]*c|eval)[[:space:]]+)'([^']*)'/\1\x02\4\x02/g" \
-  -e "s/\"([^\"\$\`]|\\\$[^(\"\`])*\"/STR/g" \
-  -e "s/'[^']*'/STR/g" \
-  -e "s/\x01/\"/g" -e "s/\x02/'/g")"
+# 0.2.3: names that are only looked up or listed (command -v gh, which gh,
+# type gh, ls ~/.local/bin/gh, find -name gh) are data too, up to a $(, ` or (.
+# 0.2.3: the quoted strings are found by quoted_view, which follows quotes as bash reads
+# them. The 0.2.0 seds paired quote characters, so an escaped quote or a quote inside
+# the other kind of string hid what followed: `echo "a\"b"; gh pr merge 1; echo "c\"d"`.
+# quoted_view <text> [msg]
+#   msg (FLAT): the quoted value of -m/--message/-F/--file becomes MSG and the first
+#     quoted argument of echo/printf becomes STR (not when PIPE_RUN); the rest is copied,
+#     also a string that holds a plain command substitution ("$(pwd)").
+#   no mode (PUB): as described above. A string also stays when a shell, interpreter,
+#     ssh or another runner is named before it in the same command (ssh host "...",
+#     bash <<<'...'), when it holds a plain command substitution, or when a pipe feeds
+#     a runner (PIPE_RUN; grep and rg patterns are still data); the pattern of grep -c
+#     is no script.
+# Strict (the input unchanged) for what it does not follow: $'...', backticks or a
+# command substitution with a quote, backslash or parenthesis in it inside double quotes,
+# a ${...} there that holds a quote, $ or backslash, a comment left in the command,
+# unbalanced quotes and more than 4,000 characters.
+RUN_NAMES='(sh|bash|zsh|dash|ksh|fish|xargs|parallel|env|exec|eval|source|watch|flock|script|runuser|python[0-9.]*|perl|ruby|node|php|ssh|su|psql|mysql|mariadb|sqlite3|duckdb|redis-cli|mongo|mongosh|cqlsh|clickhouse-client)'
+PIPE_RUN=0   # set below: a pipe feeds a runner (echo 'gh pr merge 1' | bash)
+quoted_view() {
+  # w, pw, cw: this word, the previous one, the command word; ea: echo/printf with only
+  # flags so far; rn: a runner was named in this command
+  local s="$1" mode="${2:-}" out="" c q i n body r run w="" pw="" cw="" ea=0 rn=0 LC_ALL=C
+  n=${#s}
+  (( n <= 4000 )) || { printf '%s' "$s"; return; }
+  for (( i = 0; i < n; i++ )); do
+    c="${s:i:1}"
+    case "$c" in
+      '\') out+="$c${s:i+1:1}"; w+=x; i=$((i + 1)) ;;
+      '#') [[ -z "$w" ]] && { printf '%s' "$s"; return; }; out+="$c"; w+="$c" ;;
+      \"|\')
+        [[ "$c" == "'" && "$w" == *'$' ]] && { printf '%s' "$s"; return; }
+        r="${w%%[<>]*}"; [[ -n "$r" && "${r##*/}" =~ ^${RUN_NAMES}$ ]] && rn=1   # bash<<<'...'
+        q="$c"; body=""; run=0
+        for (( i++; i < n; i++ )); do
+          c="${s:i:1}"
+          [[ "$c" == "$q" ]] && break
+          if [[ "$q" == '"' ]]; then
+            if [[ "$c" == '\' ]]; then body+="$c${s:i+1:1}"; i=$((i + 1)); continue; fi
+            [[ "$c" == '`' ]] && { printf '%s' "$s"; return; }
+            if [[ "$c${s:i+1:1}" == '$(' ]]; then        # "$(pwd)": the string stays as it is, it executes;
+              r="${s:i+2}"; r="${r%%)*}"                 # anything nested in it is not followed
+              [[ "$r" == *[\"\'\`\(\\]* ]] && { printf '%s' "$s"; return; }
+              body+="\$($r)"; i=$((i + ${#r} + 2)); run=1; continue
+            fi
+            if [[ "$c${s:i+1:1}" == '${' ]]; then        # "${X}" is text; "${x:-${y}"it's"}" is not followed
+              r="${s:i+1}"; r="${r%%\}*}"; [[ "$r" == *[\"\'\`\$\\]* ]] && { printf '%s' "$s"; return; }
+            fi
+          fi
+          body+="$c"
+        done
+        (( i < n )) || { printf '%s' "$s"; return; }
+        if [[ -n "$mode" ]]; then
+          if (( run )); then out+="$q$body$q"
+          elif [[ ( -z "$w" && "$pw" =~ ^(-m|--message|-F|--file)$ ) || "$w" =~ ^(-m|--message|-F|--file)=$ ]]; then out+="${q}MSG${q}"
+          elif (( ea )) && [[ -z "$w" ]]; then out+=STR
+          else out+="$q$body$q"; fi
+          w+=x
+        elif (( run || rn )) || { (( PIPE_RUN )) && [[ ! "${cw##*/}" =~ ^([ef]?grep|rg)$ ]]; } \
+             || [[ -z "$w" && "$pw" =~ ^(-[a-zA-Z]*c|eval)$ && ! "${cw##*/}" =~ ^([ef]?grep|rg)$ ]]; then
+          out+="$q$body$q"; w+=x                        # it executes (sh -c "...", ssh host "...", echo "..." | sh)
+        elif [[ -z "$body" || "$body" =~ [[:space:]\;\&\|] ]]; then out+=STR; w+=x
+        else out+="$body"; w+="$body"; fi               # "gh" pr merge
+        ;;
+      *)
+        if [[ "$c" == [[:space:]] ]]; then
+          if [[ -n "$w" ]]; then
+            if [[ -z "$cw" ]]; then cw="$w"; [[ "$w" == echo || "$w" == printf ]] && (( ! PIPE_RUN )) && ea=1
+            elif [[ ! "$w" =~ ^-[a-zA-Z]+$ ]]; then ea=0; fi
+            r="${w%%[<>]*}"; [[ -n "$r" && "${r##*/}" =~ ^${RUN_NAMES}$ ]] && rn=1
+            pw="$w"
+          fi
+          w=""
+        elif [[ "$c" == [\;\&\|\(\)] ]]; then pw=""; w=""; cw=""; ea=0; rn=0
+        else w+="$c"; fi
+        out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+printf '%s' "$FLAT" | grep -Eq -- "(^|[^|])\|&?[[:space:]]*([^[:space:];&|]*/)?${RUN_NAMES}([[:space:]]|$)" && PIPE_RUN=1
+[[ "$FLAT" == *[\"\']* ]] && FLAT="$(quoted_view "$FLAT" msg)"
+PUB="$FLAT"; [[ "$FLAT" == *[\"\']* ]] && PUB="$(quoted_view "$FLAT")"
+PUB="$(printf '%s' "$PUB" | sed -E \
+  -e "s/((^|[;&|(])[[:space:]]*(command[[:space:]]+-[vV]|which|type|whereis|ls)([[:space:]]+-[a-zA-Z]+)*)[[:space:]][^;&|\$\`()]*/\1 STR/g" \
+  -e "s/([[:space:]]-(name|iname|path|ipath|wholename|iwholename))[[:space:]]+[^[:space:];&|\$\`()]+/\1 STR/g")"
 hasp() { printf '%s' "$PUB" | grep -Eq -- "$1"; }
 
 # GV (0.2.2): the view for the git rules. Only the quoted arguments of read-only
 # text tools are data, so `grep -n "git add -A" docs/` is not mass staging; every
 # other quoted string stays visible exactly as in 0.2.1 (bash <<<"...",
 # perl -e '...', ssh host "...", git -c alias.x='!...'). When the command could
-# run such text (a shell, interpreter, xargs, env or exec anywhere in it, a
+# run such text (a shell, interpreter, xargs, env, exec, ssh or su anywhere in it, a
 # ./script, dot-sourcing, eval, source, <<<, <(...), $(...), backticks: also
 # `printf ... > r.sh; sh r.sh`), GV is the strict FLAT.
-TEXT_TOOLS='(grep|egrep|fgrep|rg|echo|printf|git[[:space:]]+(log|shortlog))'
-GV="$FLAT"
-if ! has '<<<|<\(|\$\(|`' && ! has "(^|[;&|(])[[:space:]]*(\.[[:space:]]|\.{0,2}/)" \
-   && ! has "${B}([^[:space:];&|]*/)?(sh|bash|zsh|dash|ksh|fish|xargs|env|exec|eval|source|python[0-9.]*|perl|ruby|node|php)([[:space:]]|$)"; then
-  GV="$(printf '%s' "$FLAT" | sed -E -e ':a' \
-    -e "s/((^|[;&|(])[[:space:]]*([^[:space:];&|]*\/)?${TEXT_TOOLS}([[:space:]][^;&|\"']*)?[[:space:]=])(\"[^\"\$\`\\\\]*\"|'[^']*')/\1STR/" -e 'ta')"
+# 0.2.3: GV comes from data_view (quote-aware; the 0.2.2 sed lost track of quotes).
+# DV (0.2.3) is the view for every other rule (the per-segment pass, docker, systemd,
+# database, migration, sudo, identity): only the arguments of grep, egrep, fgrep and
+# rg are data there. They print file content, never their own arguments, while the
+# text of echo and printf can be piped into anything that runs it.
+is_env_file() { # <path>
+  local b; b="$(basename -- "$1")"
+  case "$1" in */tests/*|*/test/*|*/fixtures/*) return 1 ;; esac
+  case "$b" in
+    .env.example|.env.sample|.env.template|.env.dist|.env.test|.env.ci) return 1 ;;
+    .env|.env.*|*.env) return 0 ;;
+    id_rsa|id_ed25519|id_ecdsa|id_dsa) return 0 ;;
+  esac
+  return 1
+}
+
+# data_view <flat> [search] : '...' and "..." quotes are followed as bash reads them.
+# GV (no mode): in a command named grep, egrep, fgrep, rg, echo, printf or git
+# log/shortlog, a quoted string holding a space or one of ; & | < > ( ) becomes STR.
+# DV (search): in a command named grep, egrep, fgrep or rg, every operand becomes STR
+# and a flag keeps its name (-c, --include) with quoted text in it blanked as in GV.
+# Never a redirect target or a word naming an env or key file. The strict view (the
+# input unchanged) for anything whose quoting or expansion it does not follow: ${...},
+# $(...), $[...], backticks and $'...' outside single quotes, <(...), >(...), <<<, a comment
+# left in the command (see strip_comments), unbalanced quotes, rg --pre/-r/--replace
+# (a preprocessor or replacement text) and more than 4,000 characters.
+data_view() {
+  local s="$1" mode="${2:-}" out="" word="" bl="" sq="" c q="" b i n nw=0 tool=0 tv="" tgt=0 prev="" LC_ALL=C
+  local meta='[[:space:];&|<>()]'
+  n=${#s}
+  (( n <= 4000 )) || { printf '%s' "$s"; return; }
+  for (( i = 0; i <= n; i++ )); do
+    c="${s:i:1}"                                   # "" at i == n ends the last word
+    if [[ -n "$q" ]]; then
+      sq+="$c"
+      if [[ "$c" == "$q" ]]; then
+        q=""; word+="$sq"; prev="$c"
+        if [[ "$sq" =~ $meta ]]; then bl+=STR; else bl+="$sq"; fi
+      elif [[ "$q" == '"' && "$c" == '\' ]]; then i=$((i + 1)); sq+="${s:i:1}"
+      elif [[ "$q" == '"' && ( "$c" == '`' || "$c${s:i+1:1}" == '$(' || "$c${s:i+1:1}" == '${' || "$c${s:i+1:1}" == '$[' ) ]]; then
+        printf '%s' "$s"; return
+      fi
+      continue
+    fi
+    case "$c" in
+      '\') word+="$c${s:i+1:1}"; bl+="$c${s:i+1:1}"; i=$((i + 1)); prev=x; continue ;;
+      \"|\') q="$c"; sq="$c"; continue ;;
+      '`') printf '%s' "$s"; return ;;
+      '$') [[ "${s:i+1:1}" == [\'\(\{\[] ]] && { printf '%s' "$s"; return; } ;;
+      '<'|'>') [[ "${s:i+1:1}" == '(' || "${s:i:3}" == '<<<' ]] && { printf '%s' "$s"; return; } ;;
+      '#') [[ -z "$word" ]] && { printf '%s' "$s"; return; } ;;   # a comment: quotes in it are text
+    esac
+    if [[ -n "$c" && "$c" != [[:space:]\;\&\|\<\>\(\)] ]]; then word+="$c"; bl+="$c"; prev="$c"; continue; fi
+    if [[ -n "$word" ]]; then                      # a word ends
+      b="${word//[\"\']/}"
+      if (( nw == 0 )); then
+        tv="${b##*/}"
+        case "$tv" in grep|egrep|fgrep|rg) tool=1 ;; echo|printf) [[ -z "$mode" ]] && tool=1 ;; git) [[ -z "$mode" ]] && tool=2 ;; esac
+      elif (( nw == 1 && tool == 2 )); then
+        case "$b" in log|shortlog) tool=1 ;; *) tool=0 ;; esac
+      fi
+      [[ "$tool$tv" == 1rg && "$b" =~ ^(--pre|--replace|-[a-zA-Z]*r) ]] && { printf '%s' "$s"; return; }
+      if (( tool == 1 && nw > 0 && ! tgt )) && ! is_env_file "$b"; then
+        if [[ -n "$mode" && "$b" != -* ]]; then out+=STR; else out+="$bl"; fi   # flags stay (grep -c)
+      else out+="$word"; fi
+      nw=$((nw + 1)); tgt=0; word=""; bl=""
+    fi
+    case "$c" in
+      '<'|'>') tgt=1 ;;
+      '|') [[ "$prev" == '>' ]] || { nw=0; tool=0; } ;;                         # >| is a redirect
+      ';'|'('|')') nw=0; tool=0 ;;
+      '&') [[ "$prev" == [\<\>] || "${s:i+1:1}" == '>' ]] || { nw=0; tool=0; } ;;   # 2>&1, &>
+    esac
+    out+="$c"; [[ -n "$c" ]] && prev="$c"
+  done
+  [[ -z "$q" ]] || { printf '%s' "$s"; return; }
+  printf '%s' "$out"
+}
+# A shell, interpreter, xargs, env, exec, ssh, su, database client or other runner
+# outside the data keeps the strict view (`printf 'DROP TABLE x;' | psql`).
+RUNNERS="${B}\\\\?[\"']?([^[:space:];&|]*/)?${RUN_NAMES}[\"']?([[:space:]]|$)"
+GV="$FLAT" DV="$FLAT"
+if ! has "(^|[;&|(])[[:space:]]*(\.[[:space:]]|\.{0,2}/)"; then
+  GV="$(data_view "$FLAT")";        printf '%s' "$GV" | grep -Eq -- "$RUNNERS" && GV="$FLAT"
+  DV="$(data_view "$FLAT" search)"; printf '%s' "$DV" | grep -Eq -- "$RUNNERS" && DV="$FLAT"
 fi
-hasg() { printf '%s' "$GV" | grep -Eq -- "$1"; }
+hasg()  { printf '%s' "$GV" | grep -Eq -- "$1"; }
+hasgi() { printf '%s' "$GV" | grep -Eiq -- "$1"; }
+hasd()  { printf '%s' "$DV" | grep -Eq -- "$1"; }
+hasdi() { printf '%s' "$DV" | grep -Eiq -- "$1"; }
 # count_calls <push|merge> : every word "push" / "merge" in FLAT (quoted text and
 # any git global option included), at least 1. Each must be a verified, granted
 # call; an over-count only makes the guard ask.
@@ -213,18 +375,59 @@ fi
 hasg "${GIT}branch[^;&|]*[[:space:]](-D|--delete[[:space:]]+--force)${E}" && ask_later "force-deleting a branch."
 hasg "${GIT}stash(${E_BARE}|[[:space:]]+(push|save|drop|pop|-u|--include-untracked|-a|--all)${E})" && ask_later "git stash moves or drops uncommitted work."
 hasg "${GIT}(checkout|switch)[^;&|]*[[:space:]](-f|--force|--discard-changes)${E}" && ask_later "checkout --force discards local changes."
-hasg "${GIT}worktree[[:space:]]+remove" && ask_later "removing a git worktree."
+# Removing a worktree asks unless it lies in this session's own scratch (0.2.3, per segment).
+WT_N="$(printf '%s' "$GV" | grep -Eo -- "${GIT}worktree[[:space:]]+remove" | wc -l)"
+WT_SEG=0 WT_OK=0           # per segment: git segments that remove a worktree / covered ones
 # Owner authorizations are written only by the prompt hook (authorize.sh).
 if has "(AILAB_DATA_DIR|CLAUDE_PLUGIN_DATA)[}\"']*/+grants" || [[ "$FLAT" == *"${AILAB_GRANTS_DIR%/}"* ]] \
    || has "plugins/data/ailab-engineering[^/[:space:]]*/grants"; then
   deny "the owner-authorization store is written only from the owner's own prompt (a line 'ailab-authorize: ...'). Ask the owner instead."
 fi
 if has "(^|[;&|(]|then|do)[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|]*[[:space:]]+)*[\"']?[^[:space:];&|]*authorize\.sh" \
-   || has "${B}(sudo[[:space:]]+)?([^[:space:];&|]*/)?(ba|da|z|k)?sh[[:space:]][^;&|]*authorize\.sh"; then
+   || printf '%s' "$FLAT" | grep -Eo -- "${B}(sudo[[:space:]]+)?([^[:space:];&|]*/)?(ba|da|z|k)?sh[[:space:]][^;&|]*authorize\.sh" \
+        | grep -Evq -- "^.?(sudo[[:space:]]+)?([^[:space:];&|]*/)?(ba|da|z|k)?sh[[:space:]]+-n[[:space:]]+[\"']?[^[:space:];&|]*authorize\.sh$"; then   # bash -n only parses (0.2.3)
   deny "authorize.sh is the owner's prompt hook; a tool call never records owner authorization. Ask the owner instead."
 fi
-has "${B}([^[:space:];&|]*/)?claude[[:space:]]([^;&|]*[[:space:]])?(-r|-c|--resume|--continue)([[:space:]=]|$)" \
-  && ask_later "resuming or continuing a Claude session from a tool call (its prompt would reach the owner-authorization hook)."
+# Resuming or continuing a Claude session, or choosing its session id, from a tool
+# call asks unless each such call is a bounded run that an owner grant
+# 'nested-claude' covers (0.2.3, verified per segment; see claude_granted).
+# Short options: clusters of claude's own -c -d -h -p -r -v (`-cp`), not `find -exec`.
+# 0.2.3: so does a Claude run that loads no plugin hooks or checks no permissions
+# (--bare, --safe-mode, --restricted, --settings, --setting-sources, a permission mode or
+# bypass): the guards would not run in it. No grant covers these. Live run 2026-12-01
+# (claude 2.1.333): --safe-mode, --restricted and --settings '{"disableAllHooks":true}' ran
+# no hook at all, --setting-sources project did not load the plugin.
+CLAUDE_RE="${B}([^[:space:];&|]*/)?claude[[:space:]]([^;&|]*[[:space:]])?[\"'\\\$]*(-[cdhprv]*[rc][cdhprv]*|--resume|--continue|--session-id|--from-pr|--bare|--safe-mode|--restricted|--settings|--setting-sources|--dangerously-skip-permissions|--allow-dangerously-skip-permissions|--permission-[a-z-]+)([^A-Za-z0-9_-]|$)"
+unquote() { printf '%s' "${1//[\"\'\\]/}"; }   # quotes and backslashes removed: "-"-continue
+# quote_join <text> : ; & | inside '...' and "..." (or escaped) become spaces. CLAUDE_RE
+# reads one command up to the next separator, so without this an option after a prompt
+# that holds one was not seen (claude -p 'a; b' --bare). Where it does not follow the
+# quoting ($'...', a command substitution or ${...} inside double quotes, unbalanced
+# quotes) every separator becomes a space. CLAUDE_RE is greedy, so each claude command
+# word then starts a line of its own (see CLAUDE_N): a covered call must never absorb a
+# second one (timeout 60 claude -p --resume <id> x; sh -c "claude --bare -p x").
+quote_join() {
+  local s="$1" out="" c q="" i n=${#1} LC_ALL=C
+  for (( i = 0; i < n; i++ )); do
+    c="${s:i:1}"
+    if [[ "$c" == '\' && "$q" != "'" ]]; then
+      out+="$c"; i=$((i + 1)); c="${s:i:1}"; [[ "$c" == [\;\&\|] ]] && c=" "
+    elif [[ -n "$q" ]]; then
+      if [[ "$c" == "$q" ]]; then q=""
+      elif [[ "$c" == [\;\&\|] ]]; then c=" "
+      elif [[ "$q" == '"' && ( "$c" == '`' || "$c${s:i+1:1}" == '$(' || "$c${s:i+1:1}" == '${' ) ]]; then q=x; break
+      fi
+    elif [[ "$c" == "'" && "$out" == *'$' ]]; then q=x; break
+    elif [[ "$c" == [\"\'] ]]; then q="$c"
+    fi
+    out+="$c"
+  done
+  [[ -z "$q" ]] || out="${s//[;&|]/ }"
+  printf '%s' "$out"
+}
+CJ="$GV"; [[ "$GV" == *claude* && "$GV" == *[\"\'\\]* ]] && CJ="$(quote_join "$GV")"
+CLAUDE_N="$(unquote "$CJ" | sed -E 's/(^|[[:space:];&|(`!{])(([^[:space:];&|]*\/)?claude[[:space:]])/\1\n\2/g' | grep -Eo -- "$CLAUDE_RE" | wc -l)"
+CLAUDE_SEG=0 CLAUDE_OK=0   # per segment: such calls in claude segments / covered ones
 
 # ---------------------------------------------------------------------------
 # 1b. Publishing and remote state (0.2.0): GitHub CLI, package and container
@@ -408,24 +611,24 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Docker / systemd / host
 # ---------------------------------------------------------------------------
-if has "${DOCKER}([[:space:]]+(system|volume|image|container|network|builder|buildx))?[[:space:]]+prune"; then
+if hasd "${DOCKER}([[:space:]]+(system|volume|image|container|network|builder|buildx))?[[:space:]]+prune"; then
   deny "docker prune is global and can delete images/volumes of other A.I. Lab products. Remove specific objects by exact name after verifying ownership."
 fi
-if has "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]]down[^;&|]*[[:space:]](-v|--volumes)${E}"; then
+if hasd "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]]down[^;&|]*[[:space:]](-v|--volumes)${E}"; then
   deny "compose down -v deletes persistent volumes (databases)."
 fi
-if has "${DOCKER}[[:space:]]+volume[[:space:]]+rm"; then
+if hasd "${DOCKER}[[:space:]]+volume[[:space:]]+rm"; then
   deny "docker volume rm deletes persistent state."
 fi
-has "${DOCKER}[[:space:]]+(stop|restart|kill|rm|rmi|pause|update|rename)(${E}|[[:space:]])" && ask_later "changing container state on a shared host."
-has "${DOCKER}[[:space:]]+image[[:space:]]+rm" && ask_later "removing a docker image."
-has "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]](up|down|restart|stop|start|rm|create|kill)(${E}|[[:space:]])" && ask_later "docker compose lifecycle change on a shared host."
-has "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]]config(${E}|[[:space:]])" && ask_later "docker compose config prints interpolated secrets."
-if has "${DOCKER}[[:space:]]+(container[[:space:]]+)?inspect(${E}|[[:space:]])" && ! has "${DOCKER}[[:space:]]+(container[[:space:]]+)?inspect[^;&|]*[[:space:]](-f|--format)([[:space:]=])"; then
+hasd "${DOCKER}[[:space:]]+(stop|restart|kill|rm|rmi|pause|update|rename)(${E}|[[:space:]])" && ask_later "changing container state on a shared host."
+hasd "${DOCKER}[[:space:]]+image[[:space:]]+rm" && ask_later "removing a docker image."
+hasd "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]](up|down|restart|stop|start|rm|create|kill)(${E}|[[:space:]])" && ask_later "docker compose lifecycle change on a shared host."
+hasd "${DOCKER}([[:space:]]+compose|-compose)[^;&|]*[[:space:]]config(${E}|[[:space:]])" && ask_later "docker compose config prints interpolated secrets."
+if hasd "${DOCKER}[[:space:]]+(container[[:space:]]+)?inspect(${E}|[[:space:]])" && ! hasd "${DOCKER}[[:space:]]+(container[[:space:]]+)?inspect[^;&|]*[[:space:]](-f|--format)([[:space:]=])"; then
   ask_later "docker inspect without --format prints container environment (secrets). Prefer: docker inspect --format '{{json .State.Health}}' <name>."
 fi
-has "${B}(sudo[[:space:]]+)?systemctl([[:space:]]+--[a-z-]+)*[[:space:]]+(reboot|poweroff|halt|kexec)${E}" && deny "host power operation."
-has "${B}(sudo[[:space:]]+)?systemctl([[:space:]]+--[a-z-]+)*[[:space:]]+(start|stop|restart|reload|reload-or-restart|try-restart|enable|disable|mask|unmask|kill|daemon-reload|isolate|edit|set-property|revert)(${E}|[[:space:]])" \
+hasd "${B}(sudo[[:space:]]+)?systemctl([[:space:]]+--[a-z-]+)*[[:space:]]+(reboot|poweroff|halt|kexec)${E}" && deny "host power operation."
+hasd "${B}(sudo[[:space:]]+)?systemctl([[:space:]]+--[a-z-]+)*[[:space:]]+(start|stop|restart|reload|reload-or-restart|try-restart|enable|disable|mask|unmask|kill|daemon-reload|isolate|edit|set-property|revert)(${E}|[[:space:]])" \
   && ask_later "systemd change on a host that runs production services."
 if has "(curl|wget)[^;&]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z|da)?sh${E}"; then
   deny "piping a download into a shell. Download, review, verify checksum, then run."
@@ -434,22 +637,45 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Databases and migrations
 # ---------------------------------------------------------------------------
-if has "${B}(psql|sqlite3|mysql|mariadb|duckdb|pg_restore|redis-cli)(${E}|[[:space:]])"; then
-  hasi "(drop[[:space:]]+(table|database|schema|index)|truncate[[:space:]]+(table[[:space:]]+)?[a-z_\"]|delete[[:space:]]+from[[:space:]]|flushall|flushdb)" \
+if hasd "${B}(psql|sqlite3|mysql|mariadb|duckdb|pg_restore|redis-cli)(${E}|[[:space:]])"; then
+  hasdi "(drop[[:space:]]+(table|database|schema|index)|truncate[[:space:]]+(table[[:space:]]+)?[a-z_\"]|delete[[:space:]]+from[[:space:]]|flushall|flushdb)" \
     && ask_later "destructive SQL/database statement."
-  has "${B}pg_restore[^;&|]*[[:space:]](-c|--clean)${E}" && ask_later "pg_restore --clean drops objects in the target database."
+  hasd "${B}pg_restore[^;&|]*[[:space:]](-c|--clean)${E}" && ask_later "pg_restore --clean drops objects in the target database."
 fi
-has "${B}(alembic|flask[[:space:]]+db|python[0-9.]*[[:space:]]+-m[[:space:]]+alembic)[^;&|]*[[:space:]](upgrade|downgrade|stamp)${E}" \
+hasd "${B}(alembic|flask[[:space:]]+db|python[0-9.]*[[:space:]]+-m[[:space:]]+alembic)[^;&|]*[[:space:]](upgrade|downgrade|stamp)${E}" \
   && ask_later "database migration: confirm target DB, fresh verified backup, and owner approval."
-if has "${B}(prisma[[:space:]]+migrate[[:space:]]+reset|manage\.py[[:space:]]+(flush|reset_db))"; then
+if hasd "${B}(prisma[[:space:]]+migrate[[:space:]]+reset|manage\.py[[:space:]]+(flush|reset_db))"; then
   deny "database reset."
 fi
-has "${B}sudo[[:space:]]" && ask_later "sudo command."
+hasd "${B}sudo[[:space:]]" && ask_later "sudo command."
 # scratch.sh trusts these for the session and scratch boundary; only the hooks set them.
-if has "(^|[^A-Za-z0-9_])(AILAB_(SESSION_ID|SCRATCH_ROOT|GUARD_CONFIG|DATA_DIR|PLUGIN_ROOT)|CLAUDE_CODE_SESSION_ID|CLAUDE_PLUGIN_(ROOT|DATA))=" \
-   || has "${B}unset[[:space:]][^;&|]*(AILAB_SESSION_ID|CLAUDE_CODE_SESSION_ID)" \
-   || has '(^|[^A-Za-z0-9_${])CLAUDE_PLUGIN_(ROOT|DATA)([^A-Za-z0-9_]|$)'; then   # printf -v, read, export, declare ...
+# 0.2.3: authorize.sh refuses prompts of a Claude session started from a tool call
+# (it inherits AILAB_SESSION_ID); clearing, unexporting or redeclaring that variable,
+# or the whole environment for a nested claude, asks too.
+# 0.2.3: read on DV without quotes and backslashes, so a name in the operands of grep or
+# rg is text and a quoted or split name (env -u "AILAB_SESSION_ID") is still a name.
+hasid() { printf '%s' "${DV//[\"\'\\]/}" | grep -Eq -- "$1"; }
+if hasid "(^|[^A-Za-z0-9_])(AILAB_(SESSION_ID|SCRATCH_ROOT|GUARD_CONFIG|DATA_DIR|PLUGIN_ROOT)|CLAUDE_CODE_SESSION_ID|CLAUDE_PLUGIN_(ROOT|DATA))=" \
+   || hasid "${B}unset[[:space:]][^;&|]*(AILAB_SESSION_ID|CLAUDE_CODE_SESSION_ID|AILAB_\*|\\$\{!|\\$\(|\`)" \
+   || hasid "${B}env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*u[[:space:]]*|--unset[= ])AILAB_SESSION_ID" \
+   || hasid "${B}(export|declare|typeset|local|readonly)[[:space:]][^;&|]*AILAB_SESSION_ID" \
+   || { hasid "${B}([^[:space:];&|]*/)?claude([[:space:]]|$)" \
+        && hasid "${B}(env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*i[a-zA-Z]*|-|--ignore-environment)|exec[[:space:]]+-[a-zA-Z]*c[a-zA-Z]*|systemd-run)([[:space:]]|$)"; } \
+   || hasid '(^|[^A-Za-z0-9_${])CLAUDE_PLUGIN_(ROOT|DATA)([^A-Za-z0-9_]|$)'; then   # printf -v, read, export, declare ...
   ask_later "overriding the plugin's session or scratch identity (AILAB_*/CLAUDE_CODE_SESSION_ID/CLAUDE_PLUGIN_*)."
+fi
+# 0.2.3: Claude started with another home or configuration directory, or in bare mode,
+# loads no plugin hooks.
+if hasid "${B}([^[:space:];&|]*/)?claude([[:space:]]|$)" && hasid "(^|[^A-Za-z0-9_])(HOME|CLAUDE_CONFIG_DIR|CLAUDE_CODE_SIMPLE|CLAUDE_CODE_SAFE_MODE)="; then
+  ask_later "starting Claude with another home or configuration directory, or in bare or safe mode (the guards would not run in it)."
+fi
+# 0.2.3: only the owner's own prompt authorizes; a Claude run whose command carries the
+# keyword asks whatever launcher clears the environment around it (setpriv --reset-env).
+# Disabling or removing a plugin stops its hooks.
+if hasid "${B}([^[:space:];&|]*/)?claude([[:space:]]|$)"; then
+  hasid "ailab-authorize" && ask_later "a Claude run whose command carries the owner-authorization keyword (only the owner's own prompt authorizes)."
+  hasid "${B}([^[:space:];&|]*/)?claude[[:space:]]+plugins?[[:space:]]+(disable|uninstall|remove|rm)([[:space:]]|$)" \
+    && ask_later "disabling or removing a Claude Code plugin (its hooks would stop running)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -473,13 +699,20 @@ has "${B}(declare|local|typeset)[[:space:]]+-[a-zA-Z]*n" && RESOLVE=0
 TOPLEVEL=1; DQ=0; SQ=0; BQ=0; PD=0; BR=0
 SAFE_VALUE='^[A-Za-z0-9_./@%+,:=-]*$'
 SAFE_WORD='^[]A-Za-z0-9_./@%+,:=*?[-]*$'
+# 0.2.3: the separators around a binding decide whether it has run when a later
+# segment runs. SEP_B / SEP_A: the separator before / after the current segment
+# ("" at either end). A binding that starts a list (after ; or a newline) holds
+# for the rest of the command; one reached only through && since its list
+# started (a && W=/x && rm -rf "$W/y") holds until that list ends (; & ||). A
+# binding next to | or & runs in a subshell and never resolves.
+SEP_B="" SEP_A="" CHAIN=1
+declare -A COND=()
 
-# var_trusted <name> : exactly one binding in the whole command, not after
-# && / || / | / &, never bound by for/read/export/... and not an array.
+# var_trusted <name> : exactly one binding in the whole command, never bound by
+# for/read/export/... and not an array (where it may be bound: note_assignments).
 var_trusted() {
   local n="$1"
   (( $(printf '%s' "$FLAT" | grep -Eo "(^|[^A-Za-z0-9_])${n}(\+|:)?=" | wc -l) == 1 )) || return 1
-  has "(&&|\|\||[|&])[[:space:]]*${n}=" && return 1
   has "${B}(for|select|read|readarray|mapfile|getopts|unset|local|declare|typeset|export|readonly|let)([[:space:]][^;&|]*)?[[:space:]]${n}([^A-Za-z0-9_]|$)" && return 1
   has "${B}printf[[:space:]][^;&|]*-v[[:space:]]*${n}([^A-Za-z0-9_]|$)" && return 1
   has "(^|[^A-Za-z0-9_])${n}\[" && return 1
@@ -512,10 +745,16 @@ resolve_word() {
 # strings, $(...), subshells or groups are never trusted. if/for/while/case
 # ends trust for the rest of the command; a closed { ...; } group does not.
 note_assignments() {
-  local seg="$1" tok n v r s all=1 toks=() clean=0 mk p
+  local seg="$1" tok n v r s all=1 toks=() clean=0 mk p bind=1 cond=0
   local re_mk='^([A-Za-z_][A-Za-z0-9_]*)=("?)\$\(mktemp[[:space:]]+-d[[:space:]]+([^[:space:]()`;&|]+)\)("?)$'
   read -ra toks <<<"$seg" || true
   (( DQ % 2 == 0 && SQ % 2 == 0 && BQ % 2 == 0 && PD == 0 )) && clean=1
+  case "$SEP_B" in                           # see SEP_B above
+    ""|";") ;;
+    "&&") if (( CHAIN )); then cond=1; else bind=0; fi ;;
+    *) bind=0 ;;
+  esac
+  [[ "$SEP_A" == "|" || "$SEP_A" == "&" ]] && bind=0
   # shellcheck disable=SC1010  # "esac" here is a literal token being matched, not syntax
   case "${toks[0]:-}" in
     if|then|elif|else|fi|for|while|until|do|done|case|esac|select|function) TOPLEVEL=0 ;;
@@ -527,18 +766,18 @@ note_assignments() {
   done
   [[ "${toks[0]:-}" == *'()'* ]] && TOPLEVEL=0
   s="${seg#"${seg%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"
-  if (( RESOLVE && TOPLEVEL && clean && BR == 0 )) \
+  if (( RESOLVE && TOPLEVEL && clean && bind && BR == 0 )) \
      && [[ "$s" =~ $re_mk && "${BASH_REMATCH[2]}" == "${BASH_REMATCH[4]}" ]]; then
     n="${BASH_REMATCH[1]}"; mk="${BASH_REMATCH[3]}"
     if var_trusted "$n"; then
       if [[ "$mk" == \'*\' && ${#mk} -ge 2 ]]; then r="${mk:1:${#mk}-2}"; else r="$(resolve_word "$mk")" || r=""; fi
       if [[ "$r" == /* && "$r" =~ $SAFE_VALUE ]]; then
         p="$(abs_path "$r" /)"
-        [[ "${p##*/}" == *XXX ]] && own_scratch "$p" && { RVAR[$n]="$p"; RTMP[$n]=1; }
+        [[ "${p##*/}" == *XXX ]] && own_scratch "$p" && { RVAR[$n]="$p"; RTMP[$n]=1; (( cond )) && COND[$n]=1; }
       fi
     fi
   fi
-  if (( RESOLVE && TOPLEVEL && ${#toks[@]} && clean && BR == 0 )); then
+  if (( RESOLVE && TOPLEVEL && ${#toks[@]} && clean && bind && BR == 0 )); then
     for tok in "${toks[@]}"; do [[ "$tok" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || all=0; done
     if (( all )); then
       for tok in "${toks[@]}"; do
@@ -547,7 +786,7 @@ note_assignments() {
         if [[ "$v" == \'*\' && ${#v} -ge 2 ]]; then r="${v:1:${#v}-2}"
         else r="$(resolve_word "$v")" || continue
         fi
-        [[ "$r" =~ $SAFE_VALUE ]] && RVAR[$n]="$r"
+        [[ "$r" =~ $SAFE_VALUE ]] && { RVAR[$n]="$r"; (( cond )) && COND[$n]=1; }
       done
     fi
   fi
@@ -599,13 +838,13 @@ hint_own() {
 # NAME=$(mktemp -d <template>XXX), NAME=$(.../scratch.sh new|path <label>),
 # for NAME in <words>.
 var_hint_own() {
-  local w="${1#[\"\']}" n b v x words=()
+  local w="${1#[\"\']}" n b v x rest words=()
   local re1='^\$\{([A-Za-z_][A-Za-z0-9_]*)(:\?[^}]*)?\}' re2='^\$([A-Za-z_][A-Za-z0-9_]*)'
   local re_mk='^"?\$\(mktemp[[:space:]]+-d[[:space:]]+([^[:space:]()]+XXX["'"'"']?)\)"?$'
   local re_sh='^"?\$\([^)]*/scratch\.sh"?[[:space:]]+(new|path)[[:space:]]+["'"'"']?[A-Za-z0-9_][A-Za-z0-9._-]*["'"'"']?\)"?$'
   [[ "$w" =~ $re1 || "$w" =~ $re2 ]] || return 1
-  n="${BASH_REMATCH[1]}"
-  [[ -z "${RVAR[$n]+set}" && "${w:${#BASH_REMATCH[0]}}" != *..* ]] || return 1
+  n="${BASH_REMATCH[1]}"; rest="${w:${#BASH_REMATCH[0]}}"
+  [[ -z "${RVAR[$n]+set}" && "$rest" != *..* ]] || return 1
   has "${B}(read|readarray|mapfile|getopts|select|let)([[:space:]][^;&|]*)?[[:space:]]${n}([^A-Za-z0-9_]|$)" && return 1
   has "${B}printf[[:space:]][^;&|]*-v[[:space:]]*${n}([^A-Za-z0-9_]|$)" && return 1
   has "(^|[^A-Za-z0-9_])${n}(\[|\+=)" && return 1
@@ -616,7 +855,7 @@ var_hint_own() {
     v="${b#*"$n"=}"
     if [[ "$v" =~ $re_mk ]]; then hint_own "${BASH_REMATCH[1]}" || return 1
     elif [[ "$v" =~ $re_sh ]]; then :     # prints <scratch root>/<session>/<label>
-    elif [[ "$v" != *'$('* ]]; then hint_own "$v" || return 1
+    elif [[ "$v" != *'$('* ]]; then hint_own "$v$rest" || return 1   # 0.2.3: the value with the rest of the word
     else return 1
     fi
   done < <(printf '%s' "$FLAT" | grep -Eo "(^|[^A-Za-z0-9_])${n}=(\"?\\\$\([^)]*\)\"?|[^[:space:];&|()]*)" || true)
@@ -624,7 +863,7 @@ var_hint_own() {
     [[ -n "$b" ]] || continue
     read -ra words <<<"${b#*[[:space:]]in[[:space:]]}" || true
     ((${#words[@]})) || return 1
-    for x in "${words[@]}"; do hint_own "$x" || return 1; done
+    for x in "${words[@]}"; do hint_own "$x$rest" || return 1; done
   done < <(printf '%s' "$FLAT" | grep -Eo "${B}for[[:space:]]+${n}[[:space:]]+in[[:space:]][^;&|]*" || true)
   printf '%s' "$SEEN" | grep -Eq "(^|[^A-Za-z0-9_])${n}=|${B}for[[:space:]]+${n}[[:space:]]+in[[:space:]]"
 }
@@ -632,6 +871,9 @@ var_hint_own() {
 depth_of() { local p="${1%/}" s; [[ -z "$p" ]] && { echo 0; return; }; s="${p//[^\/]/}"; echo "${#s}"; }
 
 is_git_internal() { [[ "$1" == */.git || "$1" == */.git/* ]]; }
+# 0.2.3: hooks and permission rules live there (disableAllHooks, enabledPlugins)
+is_claude_settings() { [[ "$1" == */.claude/settings.json || "$1" == */.claude/settings.local.json ]]; }
+ASK_SETTINGS="changing Claude Code settings from a shell command (hooks and permission rules live there)"
 
 # own_scratch <abs-path> : inside this session's plugin scratch, or strictly
 # inside this session's Claude Code scratchpad
@@ -663,6 +905,7 @@ scratch_decision() {
 # check_target <abs-path> <verb> : class policy for any mutating verb.
 check_target() {
   local p="$1" verb="$2" cls inner sd
+  is_claude_settings "$p" && ask_later "$ASK_SETTINGS: $verb '$p'."
   sd="$(scratch_decision "$p")"
   case "$sd" in
     allow) return 0 ;;
@@ -687,6 +930,9 @@ check_target() {
 check_write_dest() {
   local dp="$1" verb="$2" rec="$3"; shift 3
   local cls s
+  if [[ "${dp%/}" == */.claude ]]; then   # 0.2.3: cp x/settings.local.json .claude/
+    for s in "$@"; do is_claude_settings "/.claude/$(basename -- "$s")" && ask_later "$ASK_SETTINGS: $verb '$s' into '$dp'."; done
+  fi
   cls="$(classify_path "$dp")"
   if [[ "$cls" == appendonly ]]; then
     if [[ -d "$dp" ]]; then
@@ -697,7 +943,7 @@ check_write_dest() {
     elif [[ -e "$dp" ]]; then
       deny "$verb would overwrite existing evidence file '$dp'. Write a new timestamped file."
     fi
-  elif [[ -n "$cls" || -n "$(scratch_decision "$dp")" ]] || is_git_internal "$dp"; then
+  elif [[ -n "$cls" || -n "$(scratch_decision "$dp")" ]] || is_git_internal "$dp" || is_claude_settings "$dp"; then
     check_target "$dp" "$verb into"
   fi
 }
@@ -768,6 +1014,7 @@ check_redirects() { # <segment>
     [[ -z "$target" || "$target" == /dev/* || "$target" == \&* || "$target" == *'$'* ]] && continue
     p="$(abs_path "$target" "$EFF_CWD")"
     is_git_internal "$p" && deny "redirecting output into git internals '$p'."
+    is_claude_settings "$p" && ask_later "$ASK_SETTINGS: '$p'."
     cls="$(classify_path "$p")"
     case "$cls" in
       immutable)  deny "redirecting output into immutable path $(matched_prefix "$p")." ;;
@@ -778,9 +1025,43 @@ check_redirects() { # <segment>
 }
 
 # check_env_read <verb> : deny printing env/secret files named in ARGS.
+# after_program <verb> : index in ARGS just after the program operand of jq, sed,
+# awk, grep or perl; 0 when an option supplies the program (-e<text>, -f <file>,
+# --file=...; for jq only -f/--from-file, its -e is --exit-status), so that every
+# operand is a file. ARAW holds the raw tokens: a quoted program ("s/a/ /x/",
+# 'del(.env.KEY) | keys') may span several of them and ends at the token that holds
+# its closing quote, or at a bare closing quote token (QEND: jq '.KEY ' .env).
+# file_value <verb> <flag> (0.2.3) : the flag takes the next word as a file or glob
+# (grep --include ".env", rg -g '.env', awk -i .env): OPTV, checked, never the program.
+file_value() {
+  [[ "$1" =~ ^[ef]?grep$ && "$2" =~ ^--(include|exclude|exclude-dir|exclude-from)$ ]] \
+    || [[ "$1" == rg && "$2" =~ ^(-[a-zA-Z]*g|--(glob|iglob|ignore-file))$ ]] \
+    || [[ "$1" =~ ^[gm]?awk$ && "$2" =~ ^(-[a-zA-Z]*[il]|--(include|load))$ ]]   # -E/--exec <file> is the program
+}
+after_program() {
+  local r="${ARAW[0]:-}" q i=1 fl
+  (( EPROG )) && { printf 0; return; }
+  for fl in "${FLAGS[@]:-}"; do
+    if [[ "$1" == jq ]]; then
+      [[ "$fl" =~ ^-[a-zA-Z]*f$ || "$fl" =~ ^--from-file(=|$) ]] && { printf 0; return; }
+    elif [[ "$fl" =~ ^-[a-zA-Z]*(f$|[ef].) || "$fl" =~ ^--(file|from-file)$ || "$fl" =~ ^--(expression|file|from-file|regexp)= ]]; then
+      printf 0; return
+    fi
+  done
+  if [[ "$r" == [\"\']* && "${r:1}" != *"${r:0:1}"* ]]; then
+    q="${r:0:1}"
+    while (( i < ${#ARAW[@]} )) && [[ "${ARAW[i]}" != *"$q"* ]]; do i=$((i + 1)); done
+    if (( i < ${#ARAW[@]} )); then i=$((i + 1)); elif (( QEND )); then i=$QEND; fi
+  fi
+  printf '%s' "$i"
+}
+
 check_env_read() {
-  local v="$1" a
-  for a in "${ARGS[@]:-}"; do
+  local v="$1" a i=0
+  # 0.2.3: the first operand of jq, sed, awk and grep is program text or a pattern
+  # (jq '.env.KEY' settings.json), not a file.
+  case "$v" in jq|sed|awk|grep|egrep|rg) i="$(after_program "$v")" ;; esac
+  for a in ${OPTV[@]+"${OPTV[@]}"} "${ARGS[@]:i}"; do
     [[ -z "$a" || "$a" == *'$'* ]] && continue
     is_env_file "$a" || continue
     case "$v" in
@@ -793,16 +1074,6 @@ check_env_read() {
   done
 }
 
-is_env_file() { # <path>
-  local b; b="$(basename -- "$1")"
-  case "$1" in */tests/*|*/test/*|*/fixtures/*) return 1 ;; esac
-  case "$b" in
-    .env.example|.env.sample|.env.template|.env.dist|.env.test|.env.ci) return 1 ;;
-    .env|.env.*|*.env) return 0 ;;
-    id_rsa|id_ed25519|id_ecdsa|id_dsa) return 0 ;;
-  esac
-  return 1
-}
 
 # ---------------------------------------------------------------------------
 # Owner authorization (0.2.2). A plain `git push` / `git merge` runs without the
@@ -816,9 +1087,14 @@ is_env_file() { # <path>
 # that widens a plain push (mirror, followTags, submodules, remote.<r>.push), or
 # a command that also changes branches, refs, config, remotes or submodules.
 # ---------------------------------------------------------------------------
-GRANTS=() CWD_SURE=1 GOP=""
-if (( PUSH_N + MERGE_N )) && GF="$(grant_file "$SID")" && [[ -f "$GF" && ! -L "$GF" && -O "$GF" ]]; then
-  mapfile -t GRANTS <"$GF"
+GRANTS=() ALL_GRANTS=() CWD_SURE=1 GOP=""
+# 0.2.3: a Claude session started from another session's tool call (it inherits
+# that session's AILAB_SESSION_ID) never uses grants, also not those of a session
+# it resumed.
+if (( PUSH_N + MERGE_N + CLAUDE_N )) && [[ -z "${AILAB_SESSION_ID:-}" || "$AILAB_SESSION_ID" == "$SID" ]] \
+   && GF="$(grant_file "$SID")" && [[ -f "$GF" && ! -L "$GF" && -O "$GF" ]]; then
+  mapfile -t ALL_GRANTS <"$GF"
+  GRANTS=("${ALL_GRANTS[@]}")
   if has "git[[:space:]]([^;&|]*[[:space:]])?(checkout|switch|branch|config|remote|symbolic-ref|update-ref|worktree|submodule)([[:space:]]|$)" \
      || has "(^|[;&|(]|[[:space:]])[A-Za-z_][A-Za-z0-9_]*\+?=" \
      || has '(^|[^A-Za-z0-9_${])(HOME|PATH|CDPATH|XDG_[A-Z_]+|GIT_[A-Z_]+)([^A-Za-z0-9_]|$)' \
@@ -830,11 +1106,13 @@ if (( PUSH_N + MERGE_N )) && GF="$(grant_file "$SID")" && [[ -f "$GF" && ! -L "$
 fi
 
 # grant_covers <op> <top> <branch> <wp> [<remote> <url>]
+# 0.2.3: a grant recorded while no work package was active ("-") covers the
+# session's later work packages too (a WP started after the grant asked again).
 grant_covers() {
   local ln ts gt gb gw go gr gu
   for ln in "${GRANTS[@]}"; do
     IFS=$'\t' read -r ts gt gb gw go gr gu <<<"$ln"
-    [[ "$gt" == "$2" && "$gb" == "$3" && "$gw" == "$4" && ",$go," == *",$1,"* ]] || continue
+    [[ "$gt" == "$2" && "$gb" == "$3" && ( "$gw" == "$4" || "$gw" == - ) && ",$go," == *",$1,"* ]] || continue
     [[ "$1" != push || ( -n "$gu" && "$gr" == "${5:-}" && "$gu" == "${6:-}" ) ]] || continue
     return 0
   done
@@ -919,19 +1197,138 @@ git_granted() {
   GOP=push
 }
 
-SEGMENTS="$(printf '%s' "$FLAT" | sed -E -e 's/>\|/>/g' -e 's/&&/\n/g' -e 's/\|\|/\n/g' -e 's/;/\n/g' -e 's/\|/\n/g' -e 's/([^<>&0-9])&([^<>&]|$)/\1\n\2/g')"
-nseg="$(printf '%s\n' "$SEGMENTS" | grep -c . || true)"
+# claude_granted <tokens after claude> (0.2.3) : a bounded nested Claude run that
+# the owner authorized for this session ('ailab-authorize: nested-claude'): under
+# `timeout`, non-interactive (-p), no permission bypass, no env changes, and every
+# session it resumes or names is a literal (or resolved) session id other than
+# this session's, with only the options listed below (no --settings, tools, MCP,
+# plugins or permission modes), under a timeout of 1 s to 60 min (BOUNDED).
+# --continue picks a session the guard cannot see: never covered.
+# Words of a quoted multi-word prompt are skipped ("say --resume" is no option).
+# shell_words <token>... : WORDS = read -a tokens joined back into shell words (a quoted
+# string with spaces is one word); WQ=1 when a quote is left open.
+shell_words() {
+  local t w="" q="" c i
+  WORDS=(); WQ=0
+  for t in "$@"; do
+    [[ -n "$q" ]] && w+=" "
+    for (( i = 0; i < ${#t}; i++ )); do
+      c="${t:i:1}"
+      if [[ -n "$q" ]]; then
+        if [[ "$c" == "$q" ]]; then q=""
+        elif [[ "$q" == '"' && "$c" == '\' ]]; then i=$((i + 1)); c+="${t:i:1}"
+        fi
+      elif [[ "$c" == [\"\'] ]]; then q="$c"
+      elif [[ "$c" == '\' ]]; then i=$((i + 1)); c+="${t:i:1}"
+      fi
+      w+="$c"
+    done
+    [[ -z "$q" ]] && { WORDS+=("$w"); w=""; }
+  done
+  [[ -z "$q" ]] || { WORDS+=("$w"); WQ=1; }
+}
+# word_scan <word> : U = the word as the command receives it (quotes and escapes removed);
+# DYN=1 when bash could expand it ($ or backticks outside single quotes; braces or glob
+# characters unquoted).
+word_scan() {
+  local w="$1" c q="" i
+  U=""; DYN=0; DYNU=0
+  for (( i = 0; i < ${#w}; i++ )); do
+    c="${w:i:1}"
+    if [[ "$q" == "'" ]]; then [[ "$c" == "'" ]] && q="" || U+="$c"; continue; fi
+    if [[ "$q" == '"' ]]; then
+      case "$c" in '"') q="" ;; '$'|'`') DYN=1; U+="$c" ;; '\') i=$((i + 1)); U+="${w:i:1}" ;; *) U+="$c" ;; esac; continue
+    fi
+    case "$c" in
+      \'|\") q="$c" ;;
+      '\') i=$((i + 1)); U+="${w:i:1}" ;;                   # \--x is the option --x
+      '$'|'`'|'{'|'}'|'*'|'?'|'['|']') DYN=1; DYNU=1; U+="$c" ;;
+      *) U+="$c" ;;
+    esac
+  done
+}
+dur_ok() { # <duration> : 1 s to 60 min (timeout 0 never times out)
+  [[ "$1" =~ ^([0-9]{1,5})(s|m)?$ ]] || return 1
+  local d=$((10#${BASH_REMATCH[1]})); [[ "${BASH_REMATCH[2]}" == m ]] && d=$((d * 60))
+  (( d > 0 && d <= 3600 ))
+}
+claude_granted() {
+  local w want="" skip=0 p=0 np=0 ids=() id
+  (( BOUNDED && ! XARGS && ! ENVSET )) || return 1
+  [[ "$*" == *'$('* || "$*" == *'`'* || "$*" == *[\<\>]'('* ]] && return 1   # a command inside the prompt or an id
+  printf '%s\n' "${ALL_GRANTS[@]}" | cut -f5 | tr ',' '\n' | grep -qx nested-claude || return 1
+  shell_words "$@"; (( WQ )) && return 1
+  for w in "${WORDS[@]}"; do
+    if (( skip )); then skip=0; continue; fi
+    if [[ "$w" =~ ^([0-9]*|\&)[\<\>] ]]; then              # a redirect (2>&1, >out, > out) is no argument
+      [[ "$w" =~ ^([0-9]*|\&)[\<\>]{1,3}[\&\|]?$ ]] && skip=1; continue   # --resume > f <id>: the id is still an id
+    fi
+    if [[ "$want" == id ]]; then ids+=("$w"); want=""; continue; fi   # resolved and checked below
+    case "$w" in --resume=*|--session-id=*) ids+=("${w#*=}"); continue ;; esac
+    word_scan "$w"; (( DYN )) && return 1                    # 0.2.3: ''$X, ''*, ''{--x,y}, \--x
+    if [[ -n "$want" ]]; then [[ "$U" == -* ]] && return 1; want=""; continue; fi
+    case "$U" in      # only these options ("--x" is an option too); settings, tools, MCP, plugins, permission modes: not covered
+      -p|--print) p=1 ;;
+      --verbose|--debug|--fork-session|--include-partial-messages|--replay-user-messages) ;;
+      -r|--resume|--session-id) want=id ;;
+      --output-format|--model|--fallback-model|--max-turns|--append-system-prompt|--system-prompt|--disallowedTools|--disallowed-tools) want=value ;;
+      --output-format=*|--model=*|--fallback-model=*|--max-turns=*|--disallowedTools=*|--disallowed-tools=*) ;;
+      -*) return 1 ;;
+      *) np=$((np + 1)); (( np <= 1 )) || return 1 ;;   # one prompt
+    esac
+  done
+  (( p )) && [[ -z "$want" ]] || return 1
+  for w in "${ids[@]}"; do
+    id="$(resolve_word "$w")" || return 1
+    [[ "$id" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ && "${id,,}" != "${SID,,}" ]] || return 1
+  done
+}
+
+# worktree_scratch <tokens after git> (0.2.3) : `git [-C <dir>] worktree remove
+# [-f] <absolute path>` of a worktree inside this session's own scratch.
+worktree_scratch() {
+  local t p=""
+  while [[ "${1:-}" == -C && -n "${2:-}" ]]; do shift 2; done
+  [[ "${1:-}" == worktree && "${2:-}" == remove ]] || return 1
+  shift 2
+  for t in "$@"; do
+    case "$t" in -f|--force) ;; -*) return 1 ;; *) [[ -z "$p" ]] || return 1; p="$t" ;; esac
+  done
+  [[ -n "$p" ]] && p="$(resolve_word "$p")" || return 1
+  [[ "$p" == /* ]] || return 1      # git matches a relative <worktree> as a suffix of any worktree path
+  own_scratch "$(abs_path "$p" /)"
+}
+
+# 0.2.3: segments come from DV (grep and rg arguments are data, so
+# `grep -E "x|rm -rf /tmp/y"` is one segment) and each starts with a marker for
+# the separator before it (\x06 none, \x01 &&, \x02 ||, \x03 ;, \x04 |, \x05 &).
+SEGMENTS=$'\x06'"$(printf '%s' "$DV" | sed -E -e 's/>\|/>/g' -e 's/&&/\n\x01/g' -e 's/\|\|/\n\x02/g' -e 's/;/\n\x03/g' -e 's/\|/\n\x04/g' -e 's/([^<>&])&([^>&]|$)/\1\n\x05\2/g' -e 's/([^<>&\x05])&([^>&]|$)/\1\n\x05\2/g')"
+mapfile -t SEGS <<<"$SEGMENTS"
+nseg="$(printf '%s\n' "${SEGS[@]}" | grep -c '[^[:cntrl:]]' || true)"
 if (( nseg > 300 )); then
   emit_ask guard-bash "Owner confirmation needed: command has $nseg segments, too large to inspect reliably." "$CMD"
 fi
+sep_of() { # <marker> : sets SEP
+  case "$1" in $'\x01') SEP="&&" ;; $'\x02') SEP="||" ;; $'\x03') SEP=";" ;; $'\x04') SEP="|" ;; $'\x05') SEP="&" ;; *) SEP="" ;; esac
+}
 
 SEEN=""   # segments up to the current one (bindings before a use)
-while IFS= read -r seg; do
+for (( si = 0; si < ${#SEGS[@]}; si++ )); do
+  seg="${SEGS[si]:1}"; next="${SEGS[si+1]-}"
+  sep_of "${SEGS[si]:0:1}"; SEP_B="$SEP"
+  sep_of "${next:0:1}"; SEP_A="$SEP"
+  # A list ends at ; & or newline, and || may skip what came before: bindings
+  # reached only through && stop holding (see SEP_B).
+  if [[ "$SEP_B" == ";" || "$SEP_B" == "&" || "$SEP_B" == "||" ]]; then
+    for cv in "${!COND[@]}"; do unset "RVAR[$cv]" "RTMP[$cv]"; done
+    COND=()
+  fi
+  case "$SEP_B" in ""|";"|"&") CHAIN=1 ;; "||"|"|") CHAIN=0 ;; esac
   SEEN+="$seg;"
   note_assignments "$seg"
   read -ra T <<<"$seg" || true
   ((${#T[@]})) || continue
-  T[0]="${T[0]#[({]}"
+  [[ "${T[0]}" == \{*,* ]] || T[0]="${T[0]#[({]}"   # {rm,-rf,x} is no group
   [[ -z "${T[0]}" ]] && T=("${T[@]:1}")
   ((${#T[@]})) || continue
 
@@ -939,11 +1336,11 @@ while IFS= read -r seg; do
   t0="${T[0]}"; (( ${#T[@]} > 1 )) && [[ "$t0" == sudo || "$t0" == doas ]] && T2=("${T[@]:1}") || T2=("${T[@]}")
   if [[ ${#T2[@]} -eq 1 && ( "${T2[0]}" == env || "${T2[0]}" == printenv ) ]] \
      || [[ ${#T2[@]} -eq 2 && ( "${T2[0]} ${T2[1]}" == "export -p" || "${T2[0]} ${T2[1]}" == "declare -x" || "${T2[0]} ${T2[1]}" == "declare -p" ) ]]; then
-    deny "dumping the whole environment exposes secrets. Check one variable: [ -n \"\${VAR:-}\" ] && echo set"
+    deny "dumping the whole environment exposes secrets. Check one variable: [ -n \"\${VAR:-}\" ] && echo set; list names only: compgen -e"
   fi
 
   # Strip wrappers: sudo, env assignments, timeout, nice, nohup, xargs ...
-  XARGS=0
+  XARGS=0 BOUNDED=0 ENVSET=0
   changed=1
   while ((${#T[@]})) && ((changed)); do
     changed=0
@@ -951,11 +1348,24 @@ while IFS= read -r seg; do
       then|do|else|elif|if|while|until|'!')   # 'for f in x; do rm -rf /srv; done' is still checked
         T=("${T[@]:1}"); changed=1 ;;
       sudo|doas|nohup|command|exec|time|builtin|stdbuf|env)
+        [[ "${T[0]}" == env ]] && ENVSET=1
         T=("${T[@]:1}"); changed=1
         while ((${#T[@]})) && [[ "${T[0]}" == -* ]]; do T=("${T[@]:1}"); done ;;
-      timeout)
-        T=("${T[@]:1}"); changed=1
-        while ((${#T[@]})) && [[ "${T[0]}" == -* ]]; do T=("${T[@]:1}"); done
+      timeout)   # 0.2.3: -k/-s take a value (`timeout -k 5 300 rm -rf /etc` read 300 as the command)
+        T=("${T[@]:1}"); changed=1; tsig=0 tkill=0
+        while ((${#T[@]})) && [[ "${T[0]}" == -* ]]; do
+          case "${T[0]}" in
+            -k|--kill-after) dur_ok "${T[1]:-}" && tkill=1; T=("${T[@]:2}") ;;
+            -s|--signal) tsig=1; T=("${T[@]:2}") ;;
+            --kill-after=*) dur_ok "${T[0]#*=}" && tkill=1; T=("${T[@]:1}") ;;
+            -k?*) dur_ok "${T[0]#-k}" && tkill=1; T=("${T[@]:1}") ;;
+            -s?*|--signal=*) tsig=1; T=("${T[@]:1}") ;;
+            *) T=("${T[@]:1}") ;;
+          esac
+        done
+        # BOUNDED: a duration of 1 s to 60 min (timeout 0 never times out) ended by the
+        # default TERM or a bounded -k kill (-s CONT alone never ends it)
+        (( ! tsig || tkill )) && dur_ok "${T[0]:-}" && BOUNDED=1
         ((${#T[@]})) && T=("${T[@]:1}") ;;
       nice|ionice)
         T=("${T[@]:1}"); changed=1
@@ -979,19 +1389,34 @@ while IFS= read -r seg; do
         done
         T=("${fb_cmd[@]}"); changed=1 ;;
       *)
-        if [[ "${T[0]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then T=("${T[@]:1}"); changed=1; fi ;;
+        if [[ "${T[0]}" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?= ]]; then T=("${T[@]:1}"); changed=1; ENVSET=1
+        elif [[ "${T[0]}" =~ ^([0-9]*|\&)[\<\>] ]]; then     # 0.2.3: >/dev/null rm -rf x, <<< x rm -rf y
+          if [[ "${T[0]}" =~ ^([0-9]*|\&)[\<\>]{1,3}[\&\|]?$ ]]; then T=("${T[@]:2}"); else T=("${T[@]:1}"); fi; changed=1
+        elif [[ "${T[0]}" =~ ^([A-Za-z0-9_./-]+)[\<\>] ]]; then T[0]="${BASH_REMATCH[1]}"; changed=1   # rm>/dev/null -rf x
+        fi ;;
     esac
   done
   ((${#T[@]})) || { check_redirects "$seg"; continue; }
+  [[ "${T[0]}" == *\{*,*\}* ]] && ask_later "a brace expansion builds the command name (${T[0]})."
   verb="${T[0]#[\"\']}"; verb="${verb%[\"\']}"; verb="${verb##*/}"
+  # Known limitation: segments are cut at every ; & |, also inside a quoted operand, so
+  # the operands after `rm -rf "a;b"` or `sed -i 's/a/b/; s/c/d/'` are not read (README).
 
-  # Flags and operands (quotes stripped per token, no subshells).
-  FLAGS=(); ARGS=(); ddash=0
-  for tok in "${T[@]:1}"; do
-    tok="${tok%[)\}]}"; tok="${tok#[\"\']}"; tok="${tok%[\"\']}"
-    [[ -z "$tok" ]] && continue
+  # Flags and operands (quotes stripped per token, no subshells; ARAW: raw operands).
+  FLAGS=(); ARGS=(); ARAW=(); OPTV=(); ddash=0 EPROG=0 QEND=0 lasttok=""
+  for raw in "${T[@]:1}"; do
+    tok="${raw%[)\}]}"; tok="${tok#[\"\']}"; tok="${tok%[\"\']}"
+    if [[ -z "$tok" ]]; then   # EPROG: an empty first operand (grep -r "" .env); QEND: see after_program
+      if (( ${#ARGS[@]} )); then [[ "${raw%[)\}]}" == [\"\'] ]] && (( ! QEND )) && QEND=${#ARGS[@]}; else EPROG=1; fi
+      continue
+    fi
     if (( ! ddash )) && [[ "$tok" == "--" ]]; then ddash=1; continue; fi
-    if (( ! ddash )) && [[ "$tok" == -* ]]; then FLAGS+=("$tok"); else ARGS+=("$tok"); fi
+    if (( ! ddash )) && [[ "$tok" != -* ]] && file_value "$verb" "$lasttok"; then   # an exclusion reads nothing
+      [[ "$lasttok" == --exclude || "$lasttok" == --exclude-dir || "$tok" == '!'* ]] || OPTV+=("$tok")
+      lasttok=""; continue
+    fi
+    lasttok="$tok"
+    if (( ! ddash )) && [[ "$tok" == -* ]]; then FLAGS+=("$tok"); else ARGS+=("$tok"); ARAW+=("$raw"); fi
   done
   flagstr=" ${FLAGS[*]:-} "
 
@@ -1004,7 +1429,28 @@ while IFS= read -r seg; do
       if (( PUSH_N + MERGE_N )) && git_granted "${T[@]}"; then
         [[ "$GOP" == push ]] && PUSH_OK=$((PUSH_OK + 1))
         [[ "$GOP" == merge ]] && MERGE_OK=$((MERGE_OK + 1))
+      fi
+      if [[ " ${T[*]} " == *" worktree remove "* ]]; then
+        WT_SEG=$((WT_SEG + 1))
+        (( ! XARGS )) && worktree_scratch "${T[@]:1}" && WT_OK=$((WT_OK + 1))
       fi ;;
+
+    claude)
+      n="$(unquote "$seg" | grep -Eo -- "$CLAUDE_RE" | wc -l)"
+      if (( ! n )); then   # a word an expansion or glob could turn into an option ($X, ''*, "-"$X)
+        shell_words "${T[@]:1}"
+        skip=0
+        for w in "${WORDS[@]}"; do
+          if (( skip )); then skip=0; continue; fi
+          if [[ "$w" =~ ^([0-9]*|\&)[\<\>] ]]; then            # > out-$N.txt is no argument
+            [[ "$w" =~ ^([0-9]*|\&)[\<\>]{1,3}[\&\|]?$ ]] && skip=1; continue
+          fi
+          word_scan "$w"; (( DYNU )) || { (( DYN )) && [[ "$U" == [-\$\`]* ]]; } || continue   # 'hi'$X, "$X", "-"$X
+          n=1; break
+        done
+      fi
+      CLAUDE_SEG=$((CLAUDE_SEG + n))
+      (( n )) && claude_granted "${T[@]:1}" && CLAUDE_OK=$((CLAUDE_OK + n)) ;;
 
     shutdown|reboot|poweroff|halt|mkfs|mkfs.*|wipefs|fdisk|sfdisk|parted)
       deny "host power or disk-level destructive command ($verb)." ;;
@@ -1179,7 +1625,7 @@ while IFS= read -r seg; do
 
     sed|perl)
       if [[ "$flagstr" =~ [[:space:]]-[a-zA-Z]*i || "$flagstr" == *" --in-place"* ]]; then
-        for a in "${ARGS[@]:1}"; do
+        for a in "${ARGS[@]:$(after_program "$verb")}"; do   # the script is not a file (0.2.3: also when it has spaces)
           [[ -z "$a" || "$a" == *'$'* ]] && continue
           check_target "$(abs_path "$a" "$EFF_CWD")" "in-place edit"
         done
@@ -1187,14 +1633,14 @@ while IFS= read -r seg; do
         check_env_read "$verb"
       fi ;;
 
-    tee)
+    tee|sponge)
       append=0; [[ "$flagstr" == *" -a "* || "$flagstr" == *" --append "* ]] && append=1
       for a in "${ARGS[@]:-}"; do
         [[ -z "$a" || "$a" == *'$'* ]] && continue
         p="$(abs_path "$a" "$EFF_CWD")"; cls="$(classify_path "$p")"
         if [[ "$cls" == appendonly ]]; then
           (( append )) || { [[ -f "$p" ]] && deny "overwriting existing evidence file '$p' with tee (use tee -a or a new file)."; }
-        elif [[ -n "$cls" ]] || is_git_internal "$p"; then
+        elif [[ -n "$cls" ]] || is_git_internal "$p" || is_claude_settings "$p"; then
           check_target "$p" "write"
         fi
       done ;;
@@ -1218,7 +1664,15 @@ while IFS= read -r seg; do
   esac
 
   check_redirects "$seg"
-done <<<"$SEGMENTS"
+done
+
+# A covered call never covers another one: both counts must be covered.
+if (( CLAUDE_N > CLAUDE_OK || CLAUDE_SEG > CLAUDE_OK )); then
+  ask_later "resuming or continuing a Claude session, choosing its session id, or starting one without hooks or permission checks (--bare, --safe-mode, --restricted, --settings, --setting-sources, a permission mode or bypass), from a tool call (its prompt would reach the owner-authorization hook, or the guards would not run in it). For bounded smoke tests the owner can authorize this session with a prompt line 'ailab-authorize: nested-claude'; covered then: timeout <s> claude -p --resume <session id other than this session's>, without --continue, a permission bypass or environment changes."
+elif (( CLAUDE_N )); then
+  log_event guard-bash grant "nested claude run covered by an owner authorization" "$CMD"
+fi
+(( WT_N > WT_OK || WT_SEG > WT_OK )) && ask_later "removing a git worktree (only worktrees inside this session's scratch are removed without asking)."
 
 # Push and merge: ask unless every call was verified against an owner grant.
 if (( PUSH_N )); then

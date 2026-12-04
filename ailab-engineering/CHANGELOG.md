@@ -1,5 +1,132 @@
 # Changelog
 
+## 0.2.3 — 2026-12-01 (Guard noise reduction: read-only false positives, reliable grants, scratch cleanup, nested Claude smoke tests)
+- guard-bash, read-only commands (guard.log cases): the 0.2.2 view in which the quoted arguments
+  of read-only text tools are data is now built by a quote-aware pass (the 0.2.2 sed lost track
+  of quotes: `cat "x; grep "; rm -rf <dir>; cat " y"` hid the delete in the git rules); `$'...'`
+  and comments the guard does not strip keep the strict view. Only a
+  quoted string holding a space or one of `; & | < > ( )` becomes data, never a redirect target
+  or a word naming an env or key file. The docker, systemd, database, migration and `sudo` rules
+  and the per-command pass read that view, so `grep -n "reseed\|docker rm\|docker stop" f`,
+  `grep -rn "docker system prune" docs/`, `grep -nE "x|rm -rf /tmp/foo" docs/` and
+  `grep "sudo systemctl restart nginx"` run (they asked or were denied). `ssh`, `su` and database
+  clients (`psql`, `mysql`, `sqlite3`, `redis-cli`, ...) run as commands switch the view back to
+  strict (`printf 'DROP TABLE x;' | psql` still asks); named only inside such data they do not
+  (`grep -rnE "ssh |git push" docs` runs). Names that are only looked up or listed (`command -v gh`,
+  `which`, `type`, `whereis`, `ls ~/.local/bin/gh`, `find -name gh`) no longer count as `gh`
+  calls (up to a `$(`, backtick or parenthesis). The program operand of `jq`, `sed`, `awk` and
+  `grep` (also when quoted with spaces) is not a file: `jq '(.env // {}) | keys' settings.json`
+  was denied as printing an env file, `sed -i -E '441s/^  hasi "/  hasgi "/' a.sh` as an in-place
+  edit of `/`; with `-e<text>`, `-f <file>` or `--file=` (for jq only `-f`/`--from-file`: its
+  `-e` is `--exit-status`) every operand is still checked.
+  Environment dumps stay denied (also `env | cut -d= -f1`: a value with newlines prints its
+  other lines); the message now suggests `compgen -e` for names.
+- Owner grants: a grant recorded while no work package was active covers the session's later
+  work packages (a WP started after the grant made every push ask again); a grant for one WP
+  still does not cover another. New op `nested-claude` (needs no repository alone): a
+  `timeout <1s..60m> claude -p` run that resumes or names only session ids other than this one,
+  with only output, model, turn-limit, system-prompt and disallowed-tools options, runs without
+  asking; `--continue`, `--settings`, `--allowedTools`, `--add-dir`, `--mcp-config`,
+  `--plugin-dir`, any permission mode or bypass flag, env changes, xargs, `timeout 0`,
+  unresolved ids and this session's id still ask, and a covered call never covers another
+  resume in the same command. Without the grant every resume, continue, `--session-id` or
+  `--from-pr` asks (`--session-id`, `--from-pr`, clusters of claude's short options such as `-cp`
+  and an option right before `)` or a quote are new to that rule); `$(...)`, backticks or
+  `<(...)` anywhere in a call, also in its prompt, keep it uncovered. A session started from another session's tool call (it inherits
+  `AILAB_SESSION_ID`) never uses grants, also not those of a session it resumed, and
+  `authorize.sh` records nothing there; `env -u`, `export -n`, `declare +x` of
+  `AILAB_SESSION_ID`, and `env -i`/`exec -c` with `claude` ask.
+- Scratch cleanup: a variable bound after `&&` resolves while the `&&` chain from the start of
+  its list holds (`git status && SCR=<scratchpad> && rm -rf "$SCR/x"` asked), until `;`, `&` or
+  `||`; a binding in a pipeline or in the background no longer resolves (`W=<scratch>/x | cat;
+  rm -rf "$W"` was allowed). `git worktree remove <absolute path>` of a worktree inside this
+  session's scratch runs (a relative one asks: git matches it as a suffix of any worktree);
+  elsewhere it asks as before, also next to a covered one.
+- guard-bash: `timeout -k <d>`/`-s <signal>` take a value; `timeout -k 5 300 rm -rf /etc` read
+  `300` as the command and was allowed. `N&` (as in `sleep 1& rm -rf <dir>`) now separates
+  commands; the delete after it was not checked as its own command.
+- guard-bash, second data view (security review round 2): every rule except the git rules
+  (per-command pass, docker, systemd, databases, migrations, `sudo`, identity) reads only the
+  operands of `grep`/`egrep`/`fgrep`/`rg` as data, not `echo`/`printf` text, which can be piped
+  into a shell (`printf '%s' "true; rm -rf <dir>" | \bash`). Protected names in grep or rg
+  patterns no longer ask (`grep -n -E "CLAUDE_PLUGIN_ROOT|CLAUDE_PLUGIN_DATA" *.md`,
+  `grep -n 'AILAB_DATA_DIR=' f`); `ls | grep -i "...\|shutdown"` is not a shutdown. Both views
+  keep the strict text for `${...}` (bash reads quotes inside it differently:
+  `echo "${x#'"'}"; rm -rf <dir>; ...` hid the delete), `$(...)`, backticks, `<(...)`, `>(...)`
+  and `<<<`; a closing quote now ends a redirect (`echo x >"o";rm -rf <dir>` hid the delete);
+  `\bash`, quoted shell names, `parallel`, `watch`, `flock`, `script` and `runuser` keep the
+  strict view; `rg --pre`/`-r`/`--replace` too. An unquoted env-file name as the first operand
+  is a file (`awk -i .env`, `grep -rh --include .env . .`, `rg -g .env KEY` were allowed).
+  `bash -n <file>` may name `authorize.sh` (it only parses). Identity: `env -vu`, `env -iv`,
+  `env -`, `exec -cl`, `systemd-run` and `unset ${!AILAB_*}` ask.
+- nested-claude: options written quoted or escaped count as options (`"--dangerously-skip-
+  permissions"`, `'--settings'`, `\--permission-mode` were treated as prompt text and allowed
+  under the grant; `claude -p "--continue" '...'` was allowed even without one); unquoted `$`,
+  `{`, globs, `$` in double quotes and a second prompt word keep a call uncovered; redirections
+  are not arguments (`2>&1`); `timeout -s <signal>` without `-k` is not bounded
+  (`-s CONT` never ends the run).
+- Security review round 3: nested-claude reads whole shell words, so any expansion, glob or
+  brace in an argument keeps the call uncovered (`''$X`, `''*`, `''{--x,y}`, `'hi there'$X` were
+  covered under the grant); `timeout -k` counts only with a duration of 1 s to 60 min. Claude
+  options are counted on the text without quotes and backslashes (`"-"-continue`,
+  `--con""tinue`, `$'--resume'`), and a word an expansion could turn into an option (`$X`,
+  `"$OPT"`, a glob) asks without a grant. The identity rule ignores quotes and backslashes
+  (`export "CLAUDE_""PLUGIN_DATA=..."`, `env -u "AILAB_SESSION_ID"`, `"claude"` after `env -i`)
+  and asks for `unset` of `${!...}`, `$(...)` or backticks. `$[...]` keeps the strict view; the
+  `bash -n` exemption is exact. The value of `grep --include/--exclude/--exclude-dir/
+  --exclude-from`, `rg -g/--glob/--iglob/--ignore-file` and `awk -i/-l/-E` is checked as a file
+  and is never the program (`rg -g '.env' KEY`, `grep --include ".env"`, `awk -i ".env"` were
+  allowed; `jq .env package.json` and `rg -g '*.md' ".env" docs` were denied). `&<` separates
+  commands, a redirect before the command name is skipped (`>/dev/null rm -rf <dir>` was not
+  checked), and a brace expansion that builds the command name asks (`{rm,-rf,<dir>}`).
+- Final security verification: the publishing rules (gh, registries, deploy tools) read a view
+  built by a pass that follows quotes; the 0.2.0 sed paired quote characters, so
+  `cat \"; gh pr merge 1; cat \"`, `echo "a\"b"; gh pr merge 1; echo "c\"d"` and
+  `echo 'say "hi'; gh pr merge 1; echo 'x" y'` ran without asking. The 0.2.1 blanking of
+  `-m "..."` and of the first `echo`/`printf` argument follows backslash escapes too
+  (`echo "a\"b"; git add -A; echo "c\"d"` was allowed). `grep -c '<text>'` is not a script
+  (`grep -c 'gh pr merge' docs/x.md` asked). A Claude run that loads no plugin hooks or checks
+  no permissions asks and no grant covers it: `--bare`, `--settings`, `--setting-sources`,
+  `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--permission-mode`,
+  or `HOME=`/`CLAUDE_CONFIG_DIR=`/`CLAUDE_CODE_SIMPLE=` with `claude` (all ran without asking).
+  Shell writes to `.claude/settings.json` and `.claude/settings.local.json` ask.
+- Independent review of that verification (all cases in `tests/guard-cases.tsv`, section H).
+  Nested Claude: an option after a prompt that holds `;`, `&`, `|` or a newline was not seen
+  (`claude -p 'ailab-authorize: push<newline>thanks' --resume <this session>` and
+  `claude -p 'a; b' --bare` ran without asking); an option glued to a redirect (`-c>/dev/null`)
+  or built by an expansion after a quoted word (`'hi'$X`) counts; a Claude command that carries
+  the `ailab-authorize` keyword asks whatever launcher wraps it; `claude plugin
+  disable|uninstall|remove` asks; under a `nested-claude` grant a redirect between `--resume`
+  and its id no longer turns the id into a prompt, and `--input-format` is not covered.
+  Quoting: the `-m`/`echo`/`printf` blanking is done by the quote-following pass, so it no
+  longer starts inside another string (`grep -n 'commit -m "' f; rm -rf <dir>; echo "done"`
+  and `cat "x; echo "; gh pr merge 1; cat " y"` were allowed); a command substitution inside
+  double quotes keeps the strict view (`R="$(cd "docs" && gh pr merge 12)"`, allowed since the
+  first 0.2.3 pass); text handed to a runner stays visible (`ssh host "... npm publish"`,
+  `bash <<<'gh pr merge 1'`, `echo 'gh pr merge 1' | bash`). Settings: a file named
+  `settings.json`/`settings.local.json` copied or moved into a `.claude` directory and
+  `sponge` ask. Segments: `X+=1 rm ...`, `rm>/dev/null -rf ...`, `<<< x rm ...` and
+  `sleep 1&:&rm ...` reach the delete rules again (the last one was denied in 0.2.2).
+  Option values: `awk -E <file>` names the program again (`awk -E p.awk .env` was allowed since
+  the first 0.2.3 pass); exclusions are not env-file reads (`grep --exclude .env`,
+  `rg -g '!.env'` were denied).
+- Release gate, live nested-Claude smoke test (Claude Code 2.1.333, scratch project):
+  `--safe-mode` and `--restricted` start a session that runs no hooks and ran without asking;
+  they and `CLAUDE_CODE_SAFE_MODE=` with `claude` now ask like `--bare`, and no grant covers them.
+- Release gate, independent review of the batch above (section H6): the count of nested Claude
+  calls no longer lets a covered call absorb a second one (`timeout 60 claude -p --resume <id>
+  x; sh -c "claude --bare -p x"` ran under a `nested-claude` grant); a nested `${...}` with
+  quotes keeps the strict view; a plain `"$(cmd)"` no longer switches off message blanking
+  (`cd "$(git rev-parse --show-toplevel)" && git commit -m "... git add -A ..."` was denied)
+  or the publishing view; a pipe into a runner keeps grep patterns as data; a redirect target
+  is no claude argument (`claude -p '...' > out-$N.txt` asked); `rg --ignore-file` and
+  `grep --exclude-from` values are checked again. The ask for a deleting command with an
+  open quote was withdrawn: it fired on the tail of quoted scripts
+  (`bash -c 'make && cp a b'`); `rm -rf "a;b" <dir>` is a documented limitation as in 0.2.2.
+- Tests: adversarial and false-positive cases are inert data in `tests/guard-cases.tsv`, run by
+  `tests/run-guard-cases.sh` (also from `run-hook-tests.sh`); `GUARD_PLUGIN=<plugin dir>` runs
+  them against another build for before/after comparisons.
+
 ## 0.2.2 — 2026-11-25 (Fewer repeated approvals: task-scoped owner authorization, no docs false positives)
 - guard-bash: git command names in shell comments and in the quoted arguments of read-only text
   tools (`grep`, `egrep`, `fgrep`, `rg`, `echo`, `printf`, `git log/shortlog`) are data, not

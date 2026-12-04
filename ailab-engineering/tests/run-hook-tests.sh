@@ -1206,6 +1206,155 @@ jq -nc '{session_id:"test-session",reason:"exit",hook_event_name:"SessionEnd"}' 
 [[ ! -e "$GF" ]] && got=ok || got=present; check ok "$got" "session-end: drops the session's grants"
 ba ask 'git push origin feature/x'
 
+# ---------------- 0.2.3: guard noise reduction ----------------
+# Read-only commands that asked or were blocked in guard.log, and the real operations next to them.
+for c in 'grep -n -i "reseed\|rm -rf\|docker rm\|docker stop" tools/example-test/example-test | head -5' \
+         'grep -rn "docker system prune" docs/' 'grep -nE "x|rm -rf /tmp/foo" docs/' \
+         'grep -n "sudo systemctl restart nginx" docs/runbook.md' 'rg -n "kubectl delete ns|helm uninstall" docs' \
+         'grep -n "DROP TABLE" migrations/ ; grep -c "drop table x" docs/x.md' 'grep -A 2 -n "git push origin" docs' \
+         'grep -n "prisma migrate reset\|alembic downgrade" docs/*.md' \
+         'command -v gh hub 2>&1; find / -maxdepth 4 -type f -name gh -perm -u+x 2>/dev/null | head' \
+         'command -v gh hub 2>/dev/null; ls ~/.local/bin/gh /usr/local/bin/gh /opt/*/bin/gh 2>/dev/null; find / -xdev -name gh -type f 2>/dev/null | head -3' \
+         'which gh; type -a gh; whereis gh' \
+         "cd ~/.claude && jq 'del(.env.ANTHROPIC_API_KEY?, .env.ANTHROPIC_AUTH_TOKEN?) | (.env // {}) | keys' settings.json" \
+         "jq 'keys' settings.json && jq '(.env // {}) | keys' settings.json" "jq -e '.env.FOO' settings.json" \
+         'compgen -e | grep -iE "COMPACT|CLAUDE"; echo done' 'grep -rn -- "-f x" docs | head' 'grep -rn "" docs | head -3' \
+         "sed -i -E 's/(^|[^a-z])has \"/\\1hasg \"/g' a.sh" \
+         $'for n in 1 2; do sed -i -E "${n}s/(^|[^a-z])has \\"/\\1hasg \\"/g" "a.sh"; done && sed -i -E \'441s/^  hasi "/  hasgi "/\' a.sh'; do
+  b allow "$c"
+done
+for c in 'docker system prune -af' 'jq . .env' "jq -r '.KEY' .env" 'sed -n 1p .env' "awk '{print}' .env" \
+         'awk -f .env /dev/null' 'grep -eKEY .env' 'sed -es/x/y/ .env' 'jq -f .env x.json' 'grep -e KEY .env' \
+         "sed -i 's/a b/c d/' $T/backups/a.tar" "sed -i -es/a/b/ $T/backups/a.tar" "sed -i -e 's/a/ b/' -e s/c/d/ $T/backups/a.tar" \
+         'env' 'env | grep TOKEN' 'env | cut -d= -f2' 'printenv | sort' 'env | cut -d= -f1' 'printenv | cut -d "=" -f 1 | sort' \
+         "timeout -k 5 300 rm -rf $T/backups" "timeout -s KILL 60 rm -rf $T/backups" "sleep 1& rm -rf $T/backups" \
+         "cat \"x; grep \"; rm -rf $T/backups; cat \" y\"" "cat 'x; grep '; rm -rf $T/backups; cat ' y'" 'cat "x; grep "; cat .env; cat " y"' \
+         "echo hi > \"$T/agent-logs/old.md\"" "printf 'x' > '$T/backups/a.tar'" "echo x >> \"$T/backups/a.tar\"" \
+         'echo x > ".git/hooks/pre-commit"' 'git log --oneline > ".git/config"' 'grep -r "" ".env"' 'grep KEY ".env"' \
+         "rg . '.env'" 'grep -h . "/home/x/.ssh/id_rsa"' 'grep KEY "/a b/.env"' 'grep -n "a b" ".env"' "grep -r '' .env"; do
+  b deny "$c"
+done
+for c in 'docker stop web' 'bash -c "docker stop x"' 'grep -h "docker stop x" cmds.txt | ssh h' 'grep "x\|$(docker rm y)" f' \
+         'grep -n x docs | rm -rf /tmp/foo' 'grep -n x docs; sudo systemctl restart nginx' 'sudo apt-get install -y foo' \
+         'grep -n x f && psql -c "DROP TABLE x"' 'ls $(gh release create v1)' 'command -v $(gh release create v1)' \
+         'find . -name "$(gh pr merge 1)"' 'which gh && gh release create v1' 'ls; gh pr create --fill' \
+         'cat "x; grep "; docker rm -f prod-db; cat " y"' \
+         'cat "x; grep "; sudo systemctl stop nginx; cat " y"' "grep -n x README > \"$T/prod/db.sqlite3\"" \
+         'printf "%s\n" "DROP TABLE users;" | psql "$DATABASE_URL"' "printf '%s' 'FLUSHALL' | redis-cli" \
+         'grep -h "DROP TABLE" dump.sql | psql "$DATABASE_URL"' 'export -n AILAB_SESSION_ID; claude -p "ailab-authorize: push"' \
+         'declare +x AILAB_SESSION_ID; claude -p x' 'exec -c claude -p x' 'claude -cp "ailab-authorize: push"' 'claude -p --from-pr 12 x'; do
+  b ask "$c"
+done
+# A grant made while no work package was active covers the session's later ones;
+# a grant for one work package still does not cover another.
+rm -f "$AR/.claude/wp/ACTIVE"; prompt 'ailab-authorize: push' >/dev/null
+echo WP-C >"$AR/.claude/wp/ACTIVE"
+ba allow 'git push origin feature/x'
+ba allow $'git add -- a.md && git commit -q -F - <<\'EOF\'\ndocs: record\n\nCo-Authored-By: x\nEOF\ngit push origin feature/x 2>&1 | tail -2'
+ba ask 'git push origin main'; ba ask 'git merge topic'; ba ask 'git push upstream feature/x'
+ba ask 'git push origin feature/x' "$REPO"
+check ask "$(outcome "$S/guard-bash.sh" "$(payload_bash 'git push origin feature/x' "$AR" | jq -c '.session_id="other-session"')")" "authorized: wp=- grant, another session asks"
+check ask "$(AILAB_SESSION_ID=parent-session outcome "$S/guard-bash.sh" "$(payload_bash 'git push origin feature/x' "$AR")")" "authorized: a session started from another session's tool call ignores grants"
+check allow "$(AILAB_SESSION_ID=test-session outcome "$S/guard-bash.sh" "$(payload_bash 'git push origin feature/x' "$AR")")" "authorized: the session's own AILAB_SESSION_ID keeps its grants"
+out="$(sctx compact)"; [[ "$out" == *"push in $AR on branch feature/x, task any, push to remote origin"* ]] && got=ok || got="$out"
+check ok "$got" "session-context: a grant without WP is shown for any task"
+prompt 'ailab-authorize: revoke' >/dev/null
+prompt 'ailab-authorize: push' >/dev/null; echo WP-D >"$AR/.claude/wp/ACTIVE"; ba ask 'git push origin feature/x'
+prompt 'ailab-authorize: revoke' >/dev/null; echo WP-A >"$AR/.claude/wp/ACTIVE"
+# Scratch cleanup: a binding after && holds until its list ends; a binding in a
+# pipeline or in the background never resolves.
+b allow "git status --short && git rev-parse --short HEAD && SCR=$CP && rm -rf \$SCR/pytest-full \$SCR/full.log && git rev-parse HEAD > \$SCR/full.snapshot"
+b allow "git status && SCR=$SR/test-session && rm -rf \"\$SCR/build\""
+b allow "cd $REPO && W=$SR/test-session/wp-9 && rm -rf \"\$W\"/out"
+b redirect "git status && SCR=$CP; rm -rf \"\$SCR/compat\""
+b redirect "git status || SCR=$SR/test-session && rm -rf \"\$SCR/build\""
+b redirect "false && SCR=$SR/test-session & rm -rf \"\$SCR/build\""
+b redirect "HOME=$SR/test-session/x | cat; rm -rf \"\$HOME\""
+b redirect "W=$SR/test-session/x & rm -rf \"\$W\""
+b redirect "W=$SR/test-session/x | rm -rf \"\$W\""
+b ask "git status && W=$T/other/deep/dir && rm -rf \"\$W\""
+b deny "true && W=$T/backups && rm -rf \"\$W\""
+b deny "SCR=$SR/test-session && rm -rf \"\$SCR\"/../../.."
+b ask "SCR=$SR/test-session/x && rm -rf \"\$SCR\"/../../../other"
+# git worktree remove: only a worktree inside this session's scratch
+b allow "git worktree remove --force $SR/test-session/wt"
+b allow "Q=$SR/test-session/wp-2/qa; git worktree add --detach \$Q/base HEAD; cd \$Q/base && ls; cd - ; git worktree remove --force \$Q/base"
+b allow "git -C $REPO worktree remove $CP/wt"
+for c in "git worktree remove /tmp/other/wt" "git worktree remove $SR/other-session/wt" "git worktree remove wt" \
+         "cd $SR/test-session && git worktree remove --force feature-x" "git -C $SR/test-session/wt worktree remove --force feature-x" \
+         "git worktree remove $SR/test-session/wt; git --no-replace-objects worktree remove --force $REPO/wt" \
+         "git worktree remove \$X" "git worktree remove $SR/test-session/a $REPO" "ls | xargs git worktree remove" \
+         "git worktree remove --force $SR/test-session/wt && git worktree remove $REPO/wt" \
+         "bash -c \"git worktree remove $REPO/wt\""; do
+  b ask "$c"
+done
+# Nested Claude smoke tests: ask unless the owner authorized them for this session
+NS=66c82ace-c549-4631-86e4-f59c7f37d064
+b ask "timeout 300 claude -p --resume $NS \"next\""
+b ask "timeout 60 claude -p --session-id $NS x"
+b ask "timeout 300 claude -p \"say --resume hi\""
+out="$(prompt 'ailab-authorize: nested-claude' "$T/other")"
+[[ "$out" == *"recorded for this session: nested-claude"* && -f "$GF" ]] && got=ok || got="$out"
+check ok "$got" "authorize: nested-claude needs no repository"
+out="$(sctx compact)"; [[ "$out" == *"- nested-claude (this session)"* ]] && got=ok || got="$out"
+check ok "$got" "session-context: shows a nested-claude grant"
+for c in "timeout 300 claude -p --resume $NS \"next\"" "timeout 300 claude --print --resume=$NS 'continue the smoke test' 2>&1 | tail -3" \
+         "S=$SR/test-session/cc; SID=$NS; cd \"\$S\" && timeout 300 claude -p --resume \"\$SID\" \"next step now\" 2>&1 | tail -3" \
+         "S=$CP; cd \$S/probe; SID=$NS; timeout 300 claude -p --resume \$SID --output-format stream-json --verbose \"continue\" > out.jsonl" \
+         "timeout 60 claude -p --session-id $NS x" "timeout 300 claude -p \"say --resume hi\"" "timeout -k 5 300 claude -p -r $NS x" \
+         "timeout 5m claude -p --resume $NS --fork-session --model sonnet --max-turns 3 x" "timeout 3600 claude -p --resume $NS x"; do
+  b allow "$c"
+done
+for c in "claude -p --resume $NS x" "timeout 300 claude --resume $NS x" "timeout 300 claude -p --continue x" \
+         "timeout 300 claude -p -c x" "timeout 300 claude -pc x" "timeout 300 claude -p --resume test-session x" \
+         "timeout 300 claude -p --resume \"\$AILAB_SESSION_ID\" 'ailab-authorize: push'" "timeout 300 claude -p --resume \"\$X\" x" \
+         "timeout 300 claude -p --resume x" "timeout 300 claude -p --resume" \
+         "timeout 300 claude -p --dangerously-skip-permissions --resume $NS x" \
+         "timeout 300 claude -p --allow-dangerously-skip-permissions --resume $NS x" \
+         "timeout 300 claude -p --permission-mode bypassPermissions --resume $NS x" \
+         "timeout 300 claude -p --permission-mode=bypassPermissions --resume $NS x" \
+         "FOO=1 timeout 300 claude -p --resume $NS x" "timeout 300 env FOO=1 claude -p --resume $NS x" \
+         "timeout 300 env -u AILAB_SESSION_ID claude -p --resume $NS x" "env -i timeout 300 claude -p x" \
+         "bash -c \"timeout 300 claude -p --resume $NS x\"" "echo $NS | xargs timeout 300 claude -p --resume" \
+         "timeout 300 claude -p --resume $NS x && claude -c" "timeout 300 claude -p --resume $NS x; claude -p -r $NS y" \
+         "X=\$(timeout 300 claude -p --resume $NS x)" \
+         "timeout 5 claude -p hi; claude -p --resume test-session 'ailab-authorize: push'" "timeout 5 claude -p hi && claude --resume $NS" \
+         "timeout 5 claude -p hi; claude --continue -p x" "timeout 5 claude -p hi; timeout 60 bash -c 'claude -p -r $NS x'" \
+         "timeout 5 claude -p >| o --resume $NS x; claude --resume test-session" \
+         "timeout 300 claude -p --settings s.json --resume $NS x" "timeout 300 claude -p --settings '{\"disableAllHooks\":true}' --resume $NS x" \
+         "timeout 300 claude -p --allowedTools Bash --resume $NS x" "timeout 300 claude -p --add-dir / --resume $NS x" \
+         "timeout 300 claude -p --mcp-config m.json --resume $NS x" "timeout 300 claude -p --plugin-dir p --resume $NS x" \
+         "timeout 300 claude -p --permission-mode acceptEdits --resume $NS x" "timeout 0 claude -p --resume $NS x" \
+         "timeout 2h claude -p --resume $NS x" "timeout 3601 claude -p --resume $NS x" \
+         "timeout 300 claude -p --resume $NS \"\$(claude -p -c 'ailab-authorize: push')\"" \
+         "timeout 300 claude -p --resume $NS \"\`claude -p -c x\`\"" "timeout 300 claude -p --resume $NS <(claude -c x)"; do
+  b ask "$c"
+done
+check ask "$(outcome "$S/guard-bash.sh" "$(payload_bash "timeout 300 claude -p --resume $NS x" | jq -c '.session_id="other-session"')")" "nested-claude: another session asks"
+check ask "$(outcome "$S/guard-bash.sh" "$(payload_bash "timeout 300 claude -p --resume $NS x" | jq -c ".session_id=\"$NS\"")")" "nested-claude: resuming this very session asks"
+check ask "$(AILAB_SESSION_ID=parent-session outcome "$S/guard-bash.sh" "$(payload_bash "timeout 300 claude -p --resume $NS x")")" "nested-claude: a nested session's own grants are not used"
+prompt 'ailab-authorize: revoke' >/dev/null
+prompt 'ailab-authorize: nested-claude' "$AR" "$NS" >/dev/null
+check ask "$(outcome "$S/guard-bash.sh" "$(payload_bash "timeout 300 claude -p --resume $NS x" | jq -c ".session_id=\"$NS\"")")" "nested-claude: a granted session resuming itself asks"
+prompt 'ailab-authorize: revoke' "$AR" "$NS" >/dev/null
+# a prompt that reaches a Claude session started from another session's tool call records nothing
+out="$(AILAB_SESSION_ID=parent-session prompt 'ailab-authorize: push,nested-claude')"
+[[ "$out" == *"NOT recorded: this prompt reached a Claude session started from another session"* && ! -e "$GF" ]] && got=ok || got="$out"
+check ok "$got" "authorize: a nested session's prompt records nothing"
+out="$(AILAB_SESSION_ID=test-session prompt 'ailab-authorize: nested-claude')"; [[ "$out" == *recorded* && -f "$GF" ]] && got=ok || got="$out"
+check ok "$got" "authorize: the session's own AILAB_SESSION_ID does not block"
+prompt 'ailab-authorize: revoke' >/dev/null
+for d in 'nested-claude repo=/tmp' 'nested-claude branch=x' 'nested-claude,deploy'; do
+  out="$(prompt "ailab-authorize: $d")"; [[ "$out" == *"NOT recorded"* && ! -e "$GF" ]] && got=ok || got="$out"
+  check ok "$got" "authorize: invalid directive '$d' records nothing"
+done
+
+# ---------------- data-driven guard cases (tests/guard-cases.tsv) ----------------
+# 0.2.3: the adversarial and false-positive cases live in the TSV (inert data).
+gc="$(bash "$HERE/run-guard-cases.sh")"; printf '%s\n' "$gc" | grep '^FAIL' || true
+gp="${gc##*passed: }"; gp="${gp%% *}"; gf="${gc##*failed: }"
+PASS=$((PASS + gp)); FAIL=$((FAIL + gf))
+
 # ---------------- deny log ----------------
 [[ -s "$CLAUDE_PLUGIN_DATA/guard.log" ]] && got=ok || got=empty
 check ok "$got" "guard.log written"
