@@ -44,7 +44,7 @@ cap() {
 gq() { with_timeout 4 git -c safe.directory='*' --no-optional-locks -C "$top" "$@" 2>/dev/null; }
 
 echo "[ailab-engineering] session context (source: ${SOURCE:-unknown})"
-echo "Guardrails active: no mass git staging/clean/reset, no docker prune, no edits to backups or frozen evidence, production changes ask the owner. Temporary files: \"$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" new <label>; delete them with its clean-path <abs-path>. On SCRATCH_CLEANUP_REDIRECT retry that way without asking the owner (never for project files, production, backups or evidence)."
+echo "Guardrails active: no mass git staging/clean/reset, no docker prune, no edits to backups or frozen evidence, production changes ask the owner. Temporary files: \"$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" new <label>; delete them with its clean-path <abs-path>. That scratch and Claude Code's scratchpad belong to this session and its subagents: create, change and delete there without asking the owner. On SCRATCH_CLEANUP_REDIRECT retry that way without asking the owner (never for project files, production, backups or evidence); on UNRESOLVED_DELETE_REDIRECT or GIT_STAGE_REDIRECT rewrite the command as the message says. AILAB_* variables are already set: never assign them. In an active work package stage with \"$AILAB_PLUGIN_ROOT/scripts/wp-stage.sh\" (checked against its scope)."
 if [[ "$PARSER" == "none" ]]; then
   echo "WARNING: no jq/node/python3 found. ailab-engineering guard hooks CANNOT read tool calls and are INACTIVE. Tell the owner; install jq."
 fi
@@ -57,7 +57,7 @@ Engineering Closeout
 - Learning Review: <one evidence-backed reusable lesson -> target file> | No reusable lesson
 - Handoff: Needed — <why> | Not needed  (only if work continues elsewhere and its state is not in project memory)
 - Owner action: <one approval question> | none
-Propose only: write memory, review notes or skills after explicit owner approval (an owner authorization for this task counts: do not ask twice). Passing tests are not owner acceptance. Never stage, commit, push, deploy or restart as part of closeout. Active WP: suggest /ailab-engineering:wp-close.
+Propose only: write memory, review notes or skills after explicit owner approval (an owner authorization for this task counts: do not ask twice). Passing tests are not owner acceptance. Closeout never stages, commits, pushes, deploys or restarts (wp-close commits locally). Active WP: suggest /ailab-engineering:wp-close.
 EOF
 
 # Owner authorizations (authorize.sh) belong to one task: a new, cleared or

@@ -41,7 +41,7 @@ payload_file() { jq -nc --arg t "$1" --arg f "$2" --arg cwd "$REPO" '{session_id
 outcome() { # <script> <payload>
   local out rc
   out="$(printf '%s' "$2" | "$1" 2>"$T/stderr")"; rc=$?
-  if (( rc == 2 )) && grep -q 'SCRATCH_CLEANUP_REDIRECT' "$T/stderr"; then echo redirect
+  if (( rc == 2 )) && grep -qE '(SCRATCH_CLEANUP|UNRESOLVED_DELETE|GIT_STAGE)_REDIRECT' "$T/stderr"; then echo redirect
   elif (( rc == 2 )); then echo deny
   elif [[ "$out" == *'"permissionDecision":"ask"'* ]]; then echo ask
   elif (( rc == 0 )); then echo allow
@@ -143,7 +143,7 @@ b ask 'alembic upgrade head'
 b ask 'psql -c "DROP TABLE x"'
 b ask 'rm -rf /tmp/foo'
 b ask "rm -rf $T/other/deep/dir"
-b ask 'rm -rf "$DIR"'
+b redirect 'rm -rf "$DIR"'   # 0.2.4: unresolved target -> UNRESOLVED_DELETE_REDIRECT, not the owner
 b ask "sqlite3 $T/prod/db.sqlite3 'update t set a=1'"
 b ask "cp x $T/prod/app.py"
 b ask 'sudo ls /root'
@@ -214,7 +214,7 @@ b allow "cp report.md $T/agent-logs/new-report-2.md"
 b ask 'chown -R node:node /app/node_modules'
 b ask 'docker compose config'
 b ask "rm -rf $SR/other-session/x"
-b ask 'ls | xargs git add'
+b redirect 'ls | xargs git add'   # 0.2.4: GIT_STAGE_REDIRECT to wp-stage.sh
 b ask "rsync -a logs/ $T/agent-logs/"
 b ask 'git merge --ff-only feature'
 
@@ -226,7 +226,13 @@ check deny "$(outcome "$S/guard-bash.sh" "$(payload_bash "$big")")" "large hered
 check fast "$got" "large heredoc handled within 5s"
 
 # ---------------- verified variables, session scratchpad, guard config ----------------
-CP="/tmp/claude-4242/-proj/test-session/scratchpad"   # never created: paths are only classified
+# never created: paths are only classified. Claude Code before 2.1.33x / since (claude_scratchpad_id)
+CP="/tmp/claude-$(id -u)/-proj/test-session/scratchpad"
+CPN="/tmp/claude-$(id -u)/s/$(bash -c 'source "$1/lib/common.sh"; claude_scratchpad_id test-session' _ "$S")/scratchpad"
+check 155222194733 "$(bash -c 'source "$1/lib/common.sh"; claude_scratchpad_id 0c313a47-97c1-4594-81d9-c7ee0b997ced' _ "$S")" "scratchpad number as Claude Code 2.1.337 derives it"
+b allow "S=$CPN; rm -rf \"\$S/real-a\" \"\$S/real-b\""
+b allow "rm -rf $CPN/base/internal_links/output"
+b allow "git -C $REPO worktree remove $CPN/wt"
 mkdir -p "$SR/test-session/wp-9/clone/.git" "$T/agent-logs/_scratch/ws/.git" "$T/agent-logs/_scratch/ws/build"
 echo code >"$T/agent-logs/_scratch/ws/app.py"
 # a variable assigned a literal path earlier in the same command is checked like that path
@@ -247,21 +253,21 @@ b deny  'E=; rm -rf "$E"/*'
 b deny  "SC=$SR/test-session; W=\$SC/../..; rm -rf \"\$W\""
 # a syntactically nonempty variable proves nothing (0.1.6: when the visible part or every earlier
 # binding points into this session's scratch, SCRATCH_CLEANUP_REDIRECT replaces the owner prompt)
-b ask   'rm -rf -- "${W:?}"'
-b ask   'W=$(mktemp -d); rm -rf "$W"'
+b redirect 'rm -rf -- "${W:?}"'
+b redirect 'W=$(mktemp -d); rm -rf "$W"'
 b redirect "[[ -d x ]] && W=$SR/test-session/wp-9; rm -rf \"\$W\""
-b ask   "W=$SR/test-session/wp-9; W=$REPO/build; rm -rf \"\$W\""
-b redirect "for W in $SR/test-session/wp-9; do rm -rf \"\$W\"; done"
-b ask   "rm -rf \"\$W\"; W=$SR/test-session/wp-9"
-b ask   "W=$SR/test-session/wp-9; rm -rf \"\${W:-/}\""
-b ask   "W=$SR/test-session/wp-9; source ./env.sh; rm -rf \"\$W\""
+b redirect "W=$SR/test-session/wp-9; W=$REPO/build; rm -rf \"\$W\""
+b allow "for W in $SR/test-session/wp-9; do rm -rf \"\$W\"; done"   # 0.2.4: for loops over plain words are followed
+b redirect "rm -rf \"\$W\"; W=$SR/test-session/wp-9"
+b redirect "W=$SR/test-session/wp-9; rm -rf \"\${W:-/}\""
+b redirect "W=$SR/test-session/wp-9; source ./env.sh; rm -rf \"\$W\""
 b redirect "if true; then W=$SR/test-session/wp-9; fi; rm -rf \"\$W\""
 b redirect $'f () {\n  W='"$SR"$'/test-session/wp-9\n}\nrm -rf "$W"/*'
 b redirect $'if false\nthen\n  W='"$SR"$'/test-session/wp-9\nfi\nrm -rf "$W"/*'
 b redirect $'false && {\n  W='"$SR"$'/test-session/wp-9\n}\nrm -rf "$W"/*'
 b redirect "X=\$(cd /; W=$SR/test-session/wp-9; echo); rm -rf \"\$W\""
 b redirect "python3 -c \"import os; W=$SR/test-session/wp-9\"; rm -rf \"\$W\""
-b redirect "export W=$SR/test-session/wp-9; rm -rf \"\$W\""
+b allow "export W=$SR/test-session/wp-9; rm -rf \"\$W\""   # 0.2.4: export NAME=<literal> binds like NAME=<literal>
 b redirect "W=\"$SR/test-session/wp-9/*\"; rm -rf \$W"
 # 0.1.5: W=$(mktemp -d <own scratch>/name.XXXX) used as "${W:?}", and trust after a closed { } group.
 # The Example Project SSR-2 closeout command (2026-10-24, asked under 0.1.3), paths mapped to this sandbox:
@@ -285,22 +291,22 @@ EOF
 WT="${WT//@REPO@/$REPO}"; WT="${WT//@SR@/$SR}"; WT="${WT//@LOGS@/$T/agent-logs}"
 b allow "$WT"
 own=/test-session/; other=/other-session/
-b ask   "${WT//"$own"/"$other"}"
+b redirect "${WT//"$own"/"$other"}"
 S9="$SR/test-session/wp-9"
 b allow "W=\"\$(mktemp -d \"$S9/t.XXXXXXXX\")\" || exit 1; rm -rf --one-file-system -- \"\${W:?}\""
 b allow "W=\$(mktemp -d '$CP/t.XXXXXXXX'); rm -rf -- \"\${W:?}\""
 b allow "W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); D=\${W:?}/out; rm -rf -- \"\$D\""
 b allow "[[ -d x ]] || { echo no; exit 2; }; W=$S9/ws; rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d /tmp/t.XXXXXXXX); rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d \"$SR/other-session/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d \"$T/agent-logs/_scratch/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d \"$T/agent-logs/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d /tmp/t.XXXXXXXX); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$SR/other-session/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$T/agent-logs/_scratch/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$T/agent-logs/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
 b redirect "W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); rm -rf \"\$W\"/*"
-b ask   "W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); W=$REPO/build; rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d -u \"$S9/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d \"$S9/fixed\"); rm -rf -- \"\${W:?}\""
-b ask   "W=\$(mktemp -d \"$S9/../../other-session/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
-b ask   "S=\$1; W=\$(mktemp -d \"\$S/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); W=$REPO/build; rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d -u \"$S9/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$S9/fixed\"); rm -rf -- \"\${W:?}\""
+b redirect "W=\$(mktemp -d \"$S9/../../other-session/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
+b redirect "S=\$1; W=\$(mktemp -d \"\$S/t.XXXXXXXX\"); rm -rf -- \"\${W:?}\""
 b redirect "if true; then W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); fi; rm -rf -- \"\${W:?}\""
 b redirect "[[ -d x ]] || { W=$S9/ws; }; rm -rf \"\$W\"/*"
 b redirect "true || { : \"a; } b\"; W=$S9/ws; }; rm -rf \"\$W\"/*"
@@ -308,7 +314,7 @@ b deny  "W=\$(mktemp -d \"$S9/t.XXXXXXXX\"); rm -rf -- \"\${W:?}/../../..\""
 # 0.1.6: scratch cleanup redirect. The Example Project ACTION-INTEL-V2 command (asked under 0.1.5):
 WSCR="$SR/test-session/wp-ACTION-INTEL-V2"
 WAI=$'SCR='"$WSCR"$'\n\nfor p in tests full; do\n    rm -rf -- "${SCR:?}/applytest-$p"\n    mkdir -p "$SCR/applytest-$p"\ndone'
-b redirect "$WAI"
+b allow    "$WAI"   # 0.2.4: the loop is followed, every target is in this session's scratch
 b ask      "${WAI//"$own"/"$other"}"
 # the retry the redirect asks for
 b allow    $'SCR='"$WSCR"$'\nfor p in tests full; do\n    "$AILAB_PLUGIN_ROOT/scripts/scratch.sh" clean-path --missing-ok "${SCR:?}/applytest-$p"\n    mkdir -p "$SCR/applytest-$p"\ndone'
@@ -317,33 +323,33 @@ b redirect "SCR=$WSCR; for d in \"\$SCR/a\" \"\$SCR/b\"; do rm -rf -- \"\$d\"; d
 b redirect "SCR=$WSCR; { W=\$(mktemp -d \"\$SCR/x.XXXXXXXX\"); touch \"\$W/f\"; rm -rf -- \"\${W:?}\"; }"
 b redirect "S=\"\$(\"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" new wp-x)\"; rm -rf \"\$S/build\""
 b redirect "SCR=$WSCR; for p in a b; do D=\"\$SCR/out-\$p\"; rm -rf -- \"\${D:?}\"; done"
-b redirect "for p in a b; do rm -rf \"$CP/run-\$p\"; done"
+b allow    "for p in a b; do rm -rf \"$CP/run-\$p\"; done"
 b redirect "SCR=$WSCR; rm -rf \"\$SCR\"/{a,b}"
 # not this session's scratch, or not provable: the old decision stays
-b ask      "SCR=$WSCR; rm -rf \"\$SCR/../../x\$p\""
+b redirect "SCR=$WSCR; rm -rf \"\$SCR/../../x\$p\""
 b ask      "SCR=$WSCR; for p in a; do rm -rf \"\${SCR:?}/x\$p/../../../../../srv\"; done"
-b ask      "SCR=$WSCR; for p in a; do rm -rf \"\$SCR/\$p/..\"; done"
-b ask      "rm -rf \"$WSCR/\$(echo ../../x)\""
-b ask      "rm -rf \"$WSCR/x-\`date\`\""
-b ask      "D=$WSCR/a; for p in a b; do rm -rf \"\$D\"; D=$T/backups/x; done"
-b ask      "for p in a b; do rm -rf \"$REPO/out-\$p\"; done"
-b ask      "for p in a; do rm -rf \"$T/backups/\$p\"; done"
+b allow    "SCR=$WSCR; for p in a; do rm -rf \"\$SCR/\$p/..\"; done"   # as rm -rf $WSCR (and rm refuses a path ending in ..)
+b redirect "rm -rf \"$WSCR/\$(echo ../../x)\""
+b redirect "rm -rf \"$WSCR/x-\`date\`\""
+b redirect "D=$WSCR/a; for p in a b; do rm -rf \"\$D\"; D=$T/backups/x; done"
+b allow    "for p in a b; do rm -rf \"$REPO/out-\$p\"; done"   # as rm -rf $REPO/out-a $REPO/out-b
+b deny     "for p in a; do rm -rf \"$T/backups/\$p\"; done"   # as rm -rf $T/backups/a
 b ask      "for p in a; do rm -rf \"$SR/\$p\"; done"
 b ask      "for p in a; do rm -rf \"/tmp/claude-4242/-proj/other-session/scratchpad/\$p\"; done"
-b ask      "D=$WSCR/a; D=$T/prod/x; rm -rf \"\$D\""
-b ask      "rm -rf \"\$D\"; D=$WSCR/a"
-b ask      "for d; do rm -rf \"\$d\"; done"
-b ask      "read D; rm -rf \"\$D\""
-b ask      "D=\$(cat list); rm -rf \"\$D\""
-b ask      "D=\$(mktemp -d -p $WSCR x.XXXXXXXX); rm -rf \"\$D\""
-b ask      "SCR=$WSCR; source ./env.sh; rm -rf \"\$SCR/\$p\""
+b redirect "D=$WSCR/a; D=$T/prod/x; rm -rf \"\$D\""
+b redirect "rm -rf \"\$D\"; D=$WSCR/a"
+b redirect "for d; do rm -rf \"\$d\"; done"
+b redirect "read D; rm -rf \"\$D\""
+b redirect "D=\$(cat list); rm -rf \"\$D\""
+b redirect "D=\$(mktemp -d -p $WSCR x.XXXXXXXX); rm -rf \"\$D\""
+b redirect "SCR=$WSCR; source ./env.sh; rm -rf \"\$SCR/\$p\""
 b deny     "SCR=$WSCR; for p in a; do rm -rf -- \"\${SCR:?}/t-\$p\" /srv; done"
 b deny     "for p in a; do rm -rf \"$WSCR/\$p\"; done; rm -rf $T/backups"
 # merely naming the helper grants nothing
 b deny     "\"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" clean-path $WSCR/a; rm -rf $REPO"
-b ask      "S=\$(\"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" new x); rm -rf \"\$OTHER\""
-b ask      "rm -rf \"\$X\" # scratch.sh clean-path"
-b ask      "echo scratch.sh clean-path; rm -rf \"\$DIR\""
+b redirect "S=\$(\"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" new x); rm -rf \"\$OTHER\""
+b redirect "rm -rf \"\$X\" # scratch.sh clean-path"
+b redirect "echo scratch.sh clean-path; rm -rf \"\$DIR\""
 # overriding the identity the helper trusts asks the owner
 b ask      "AILAB_SCRATCH_ROOT=$T/work AILAB_SESSION_ID=repo \"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" clean-path $REPO/build"
 b ask      "export AILAB_SESSION_ID=other-session"
@@ -351,10 +357,12 @@ b ask      "CLAUDE_CODE_SESSION_ID=x \"\$AILAB_PLUGIN_ROOT/scripts/scratch.sh\" 
 b ask      "unset CLAUDE_CODE_SESSION_ID; ls"
 b allow    "echo \"\$AILAB_SESSION_ID\" \"\$CLAUDE_CODE_SESSION_ID\""
 # the redirect is recoverable: no owner prompt, no "do not retry" text, names the helper, logged
-msg="$(printf '%s' "$(payload_bash "$WAI")" | "$S/guard-bash.sh" 2>&1 >/dev/null)"
+WRD="SCR=$WSCR; for d in \$(ls \"\$SCR\"); do rm -rf -- \"\$SCR/\$d\"; done"
+b redirect "$WRD"
+msg="$(printf '%s' "$(payload_bash "$WRD")" | "$S/guard-bash.sh" 2>&1 >/dev/null)"
 [[ "$msg" == *'scratch.sh" clean-path'* && "$msg" == *"Do not request owner approval"* && "$msg" != *"Do not retry"* ]] && got=ok || got="$msg"
 check ok "$got" "redirect message names clean-path and invites the retry"
-out="$(printf '%s' "$(payload_bash "$WAI")" | "$S/guard-bash.sh" 2>/dev/null)"
+out="$(printf '%s' "$(payload_bash "$WRD")" | "$S/guard-bash.sh" 2>/dev/null)"
 [[ -z "$out" ]] && got=ok || got="$out"
 check ok "$got" "redirect emits no owner permission prompt"
 grep -q $'\tguard-bash\tredirect\t' "$CLAUDE_PLUGIN_DATA/guard.log" && got=ok || got=missing
@@ -366,7 +374,12 @@ b deny  "true; while false; do mv $T/agent-logs/old.md /tmp/; done"
 b allow "for d in build; do rm -rf $REPO/build; done"
 # only this session's scratchpad, strictly inside it
 b ask   "rm -rf /tmp/claude-4242/-proj/other-session/scratchpad/x"
-b ask   "rm -rf $CP"
+b allow "rm -rf $CP"            # 0.2.4: its own scratchpad may be deleted and re-created
+b allow "rm -rf $CPN && mkdir -p $CPN/run"
+b ask   "rm -rf /tmp/claude-$(id -u)/s"
+b ask   "rm -rf ${CPN%/scratchpad}"
+b ask   "rm -rf /tmp/claude-$(id -u)/s/000000000001/scratchpad/x"
+b ask   "rm -rf $CPN/../../000000000001/scratchpad/x"
 # a git repository inside shared, owner-declared scratch still needs the owner
 b ask   "rm -rf $T/agent-logs/_scratch/ws"
 # the guard config declares scratch areas: only the owner changes it
@@ -481,6 +494,15 @@ check 3 "$(cpq "$WS/ke"$'\n'"ep")" "clean-path refuses control characters"
 check 3 "$(cpq "/tmp/claude-$(id -u)/-proj/other-session/scratchpad/x")" "clean-path refuses another session's scratchpad"
 check 3 "$(cpq "/tmp/claude-$(id -u)/-proj/test-session/scratchpad")" "clean-path refuses the scratchpad root"
 check 3 "$(cpq "/tmp/claude-1/-proj/test-session/scratchpad/x")" "clean-path refuses another user's scratchpad"
+# 0.2.4: Claude Code 2.1.33x layout <tmp>/claude-<uid>/s/<n>/scratchpad, here below CLAUDE_CODE_TMPDIR
+CT="$T/ctmp"; PADN="$CT/${CPN#/tmp/}"; PADO="$CT/claude-$(id -u)/s/000000000001/scratchpad"
+mkdir -p "$PADN/run/a" "$PADN/keep" "$PADO/x" && chmod 700 "$PADN" "$PADO"   # as Claude Code creates them
+check 0 "$(CLAUDE_CODE_TMPDIR="$CT" cpq "$PADN/run")" "clean-path: directory inside the session's scratchpad (2.1.33x layout)"
+check "gone exists" "$(gone "$PADN/run") $(gone "$PADN/keep")" "clean-path: only the named scratchpad directory removed"
+check 3 "$(CLAUDE_CODE_TMPDIR="$CT" cpq "$PADN")" "clean-path refuses the scratchpad root (2.1.33x layout)"
+check 3 "$(CLAUDE_CODE_TMPDIR="$CT" cpq "$PADO/x")" "clean-path refuses another session's scratchpad (2.1.33x layout)"
+check 3 "$(cpq "$PADN/keep")" "clean-path refuses a scratchpad below a temp base the session does not use"
+check exists "$(gone "$PADO/x")" "clean-path: other session's scratchpad intact"
 ln -s "$T/other" "$WS/outlink"; ln -s "$T/other/deep" "$WS/plink"
 check 3 "$(cpq "$WS/outlink")" "clean-path refuses a symlink leading outside"
 check 3 "$(cpq "$WS/plink/dir")" "clean-path refuses a symlinked parent"
@@ -1136,7 +1158,8 @@ b allow "shellcheck -S warning $S/authorize.sh"
 b ask "claude -p --resume \"\$AILAB_SESSION_ID\" 'ailab-authorize: push'"
 b ask "printf -v CLAUDE_PLUGIN_DATA %s \"\$AILAB_DATA_DIR\"; export CLAUDE_PLUGIN_DATA; printf '{}' | find \"\$AILAB_PLUGIN_ROOT/scripts\" -name 'authoriz*' -exec bash {} \\;"
 b ask 'read -r CLAUDE_PLUGIN_DATA < f; export CLAUDE_PLUGIN_DATA'
-b ask 'declare -x CLAUDE_PLUGIN_DATA'
+b allow 'declare -x CLAUDE_PLUGIN_DATA'   # 0.2.4: exports the value it has; a new value asks:
+b ask 'declare -x CLAUDE_PLUGIN_DATA=/tmp/x'
 out="$(jq -nc --arg cwd "$AR" '{session_id:"test-session",cwd:$cwd,hook_event_name:"UserPromptSubmit",prompt:"ailab-authorize: push"}' \
   | env -u CLAUDE_PLUGIN_DATA "$S/authorize.sh")"
 [[ "$out" == *"NOT recorded: not run by the Claude Code hook runner"* ]] && got=ok || got="$out"

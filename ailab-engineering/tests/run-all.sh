@@ -29,6 +29,7 @@ else
   run intel-nosandbox env AILAB_SANDBOX_DISABLE=1 bash tests/run-intel-tests.sh
 fi
 run contract bash tests/run-contract-tests.sh
+run wp-stage bash tests/run-wp-stage-tests.sh
 run codex bash tests/run-codex-tests.sh
 if [[ "${1:-}" == --with-install ]]; then run install bash tests/run-install-tests.sh; run upgrade bash tests/run-upgrade-tests.sh
 else skip install "add --with-install"; skip upgrade "add --with-install"; fi

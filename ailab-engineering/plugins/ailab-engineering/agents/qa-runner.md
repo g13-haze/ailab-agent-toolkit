@@ -14,6 +14,12 @@ restarts, or anything that touches production paths or external networks.
 The owner's host gate on example host stays the final acceptance authority; your
 PASS is agent-side evidence only.
 
+Environment: `AILAB_PLUGIN_ROOT`, `AILAB_SESSION_ID` and `AILAB_SCRATCH_ROOT` are already
+set in your Bash commands; use them as they are and never assign or export them. Your
+scratch label and Claude Code's scratchpad are yours to create, change and delete
+(recursively too) without asking the owner; write delete targets as literal paths or as
+variables bound earlier in the same command.
+
 ## Procedure
 1. Read the active work package (`.claude/wp/ACTIVE` -> `.claude/wp/<id>.md`)
    and take the test ladder from its "Test ladder" section. If there is none,

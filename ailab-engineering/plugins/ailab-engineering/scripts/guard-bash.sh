@@ -29,8 +29,12 @@ CWD="$(json_get .cwd)"
 CWD="${CWD:-$PWD}"
 [[ -d "$CWD" ]] && CWD="$(cd "$CWD" 2>/dev/null && pwd -P || printf '%s' "$CWD")"
 load_protected_paths
+# 0.2.4: this session's temporary workspaces (lib/common.sh); a Claude session started
+# from another session's tool call inherits that session's AILAB_SESSION_ID and also owns
+# its parent's.
+own_temp_hook "$SID"
 
-ASKS=() REDIRECTS=()
+ASKS=() REDIRECTS=() UNRESOLVED=()
 ask_later() { ASKS+=("$1"); }
 deny()      { emit_deny guard-bash "$1" "$CMD"; }
 
@@ -130,6 +134,7 @@ hasi() { printf '%s' "$FLAT" | grep -Eiq -- "$1"; }
 # which executes. Single quoted words are unquoted, so `"gh" pr merge` is still seen.
 # 0.2.3: names that are only looked up or listed (command -v gh, which gh,
 # type gh, ls ~/.local/bin/gh, find -name gh) are data too, up to a $(, ` or (.
+# 0.2.4: so are the words of a for/select list (for c in ssh gh git; do command -v "$c"; done).
 # 0.2.3: the quoted strings are found by quoted_view, which follows quotes as bash reads
 # them. The 0.2.0 seds paired quote characters, so an escaped quote or a quote inside
 # the other kind of string hid what followed: `echo "a\"b"; gh pr merge 1; echo "c\"d"`.
@@ -214,6 +219,7 @@ printf '%s' "$FLAT" | grep -Eq -- "(^|[^|])\|&?[[:space:]]*([^[:space:];&|]*/)?$
 PUB="$FLAT"; [[ "$FLAT" == *[\"\']* ]] && PUB="$(quoted_view "$FLAT")"
 PUB="$(printf '%s' "$PUB" | sed -E \
   -e "s/((^|[;&|(])[[:space:]]*(command[[:space:]]+-[vV]|which|type|whereis|ls)([[:space:]]+-[a-zA-Z]+)*)[[:space:]][^;&|\$\`()]*/\1 STR/g" \
+  -e "s/((^|[;&|(])[[:space:]]*(for|select)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in)[[:space:]][^;&|\$\`()]*/\1 STR/g" \
   -e "s/([[:space:]]-(name|iname|path|ipath|wholename|iwholename))[[:space:]]+[^[:space:];&|\$\`()]+/\1 STR/g")"
 hasp() { printf '%s' "$PUB" | grep -Eq -- "$1"; }
 
@@ -328,11 +334,18 @@ count_calls() {
 # 1. Git: mass staging, discarding work, rewriting history
 # ---------------------------------------------------------------------------
 if hasg "${GIT}(add|stage)([[:space:]][^;&|]*)?[[:space:]]${Q}(-A|--all|-u|--update|\.|\./|:/|\*|-[a-zA-Z]*A[a-zA-Z]*)${Q}${E}"; then
-  deny "mass staging (git add -A / . / -u / --all). Stage an explicit file list: git add -- <file1> <file2>, then show git diff --cached --stat."
+  deny "mass staging (git add -A / . / -u / --all). Stage an explicit file list: git add -- <file1> <file2>, or in an active work package \"\$AILAB_PLUGIN_ROOT/scripts/wp-stage.sh\" --changed (checks every path against its scope first); then show git diff --cached --stat."
 fi
-hasg "${B}xargs[^;&|]*[[:space:]]git[[:space:]]+(add|stage)${E}" && ask_later "staging files from a generated list (xargs git add)."
+# 0.2.4: a generated list of paths to stage (xargs git add, git add $(...), --pathspec-from-file)
+# goes through wp-stage.sh, which checks each path against the active work package before it
+# stages anything (recoverable redirect, no owner prompt; see the end of this script).
+STAGE_LIST=0
+if hasg "${B}xargs[^;&|]*[[:space:]]git[[:space:]]+(add|stage)${E}" \
+   || hasg "${GIT}(add|stage)[^;&|]*([[:space:]]|=)[\"']?([$][(]|\`|--pathspec-from-file)"; then
+  STAGE_LIST=1
+fi
 if hasg "${GIT}commit([[:space:]][^;&|]*)?[[:space:]](-[b-zA-Z]*a[a-zA-Z]*|--all)${E}"; then
-  deny "git commit -a stages every tracked change. Stage explicit files first, then commit."
+  deny "git commit -a stages every tracked change. Stage explicit files first (git add -- <file>..., or wp-stage.sh in an active work package), then commit."
 fi
 if hasg "${GIT}clean(${E}|[[:space:]])" && ! hasg "${GIT}clean[^;&|]*[[:space:]](-n|--dry-run|-[a-zA-Z]*n[a-zA-Z]*)${E}"; then
   deny "git clean deletes untracked files (often owner work, evidence or untracked source). Only 'git clean -n' (dry run) is allowed."
@@ -654,15 +667,75 @@ hasd "${B}sudo[[:space:]]" && ask_later "sudo command."
 # or the whole environment for a nested claude, asks too.
 # 0.2.3: read on DV without quotes and backslashes, so a name in the operands of grep or
 # rg is text and a quoted or split name (env -u "AILAB_SESSION_ID") is still a name.
-hasid() { printf '%s' "${DV//[\"\'\\]/}" | grep -Eq -- "$1"; }
-if hasid "(^|[^A-Za-z0-9_])(AILAB_(SESSION_ID|SCRATCH_ROOT|GUARD_CONFIG|DATA_DIR|PLUGIN_ROOT)|CLAUDE_CODE_SESSION_ID|CLAUDE_PLUGIN_(ROOT|DATA))=" \
-   || hasid "${B}unset[[:space:]][^;&|]*(AILAB_SESSION_ID|CLAUDE_CODE_SESSION_ID|AILAB_\*|\\$\{!|\\$\(|\`)" \
-   || hasid "${B}env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*u[[:space:]]*|--unset[= ])AILAB_SESSION_ID" \
-   || hasid "${B}(export|declare|typeset|local|readonly)[[:space:]][^;&|]*AILAB_SESSION_ID" \
+# 0.2.4: a binding that sets the value the hooks already use is a no-op and runs
+# (export AILAB_PLUGIN_ROOT=<this plugin>, X=$X, AILAB_SESSION_ID=<this session>): the
+# literal value must name the same path (abs_path) or session id, or be the variable itself
+# (NAME=$NAME); anything else (+=, NAME[i]=, other text, other variables, expansions, a
+# value with quotes inside) asks as before. A name is a binding only after =, or as an operand
+# of read, mapfile, readarray, getopts, let, local, readonly, for, select, printf -v and
+# of export, declare, typeset with an option other than -p/-x; mentions elsewhere are text
+# (sed 's/CLAUDE_PLUGIN_ROOT/x/' asked in 0.2.3).
+IDN='AILAB_(SESSION_ID|SCRATCH_ROOT|GUARD_CONFIG|DATA_DIR|PLUGIN_ROOT)|CLAUDE_CODE_SESSION_ID|CLAUDE_PLUGIN_(ROOT|DATA)'
+IDV="${DV//[\"\'\\]/}"
+hasid() { printf '%s' "$IDV" | grep -Eq -- "$1"; }
+id_value() { # <name> : the value the hooks use
+  case "$1" in
+    AILAB_PLUGIN_ROOT|CLAUDE_PLUGIN_ROOT) abs_path "$AILAB_PLUGIN_ROOT" / ;;
+    AILAB_DATA_DIR|CLAUDE_PLUGIN_DATA)    abs_path "$AILAB_DATA_DIR" / ;;
+    AILAB_SCRATCH_ROOT)                   abs_path "$AILAB_SCRATCH_ROOT" / ;;
+    AILAB_GUARD_CONFIG)                   abs_path "$AILAB_USER_CONFIG" / ;;
+    AILAB_SESSION_ID|CLAUDE_CODE_SESSION_ID) printf 'sid:%s' "$SID" ;;
+  esac
+}
+ID_BAD='["'"'"'`\\;&|<>()[:space:]]'   # quotes, backslash, separators or space left in a value
+id_noop() { # <name>=<value> as written (quotes kept)
+  local n="${1%%=*}" v="${1#*=}" want got r sq=0
+  want="$(id_value "$n")"; [[ -n "$want" && "$want" != sid: ]] || return 1
+  [[ "$v" == \'*\' ]] && (( ${#v} >= 2 )) && sq=1   # single quotes keep $NAME and ~ literal
+  [[ "$v" == \"*\" || "$v" == \'*\' ]] && (( ${#v} >= 2 )) && v="${v:1:${#v}-2}"
+  [[ -n "$v" && ! "$v" =~ $ID_BAD ]] || return 1
+  r="${v#\$}"; [[ "$r" == \{*\} ]] && r="${r:1:${#r}-2}"
+  if (( ! sq )) && [[ "$v" == \$* && "$r" =~ ^($IDN)$ ]]; then [[ "$r" == "$n" ]] || return 1; got="$want"   # NAME=$NAME
+  elif [[ "$want" == sid:* ]]; then got="sid:$v"
+  elif [[ "$v" == / || "$v" == /* || ( "$v" == \~* && $sq == 0 ) ]] && [[ "$v" != *[\$\*\?\[\{]* ]]; then got="$(abs_path "$v" /)"
+  else return 1
+  fi
+  [[ "$got" == "$want" ]]
+}
+ID_SET=0
+if hasid "(^|[^A-Za-z0-9_])(${IDN})(\[[^]]*\])?\+?="; then   # NAME[0]= sets $NAME too
+  id_all="$(printf '%s' "$IDV" | grep -Eo -- "(^|[^A-Za-z0-9_])(${IDN})(\[[^]]*\])?\+?=" | wc -l)"
+  # each binding as written, at the places IDV counts it (a quote or backslash may stand
+  # before the name: "NAME=$NAME" in echo text or export "..."); every one must be a no-op
+  # and none may be missing (x"NAME=$NAME" is no binding and is not counted either)
+  id_ok=0
+  while IFS= read -r m; do
+    m="${m#[^A-Z\"\'\\]}"; [[ -n "$m" ]] || continue
+    case "$m" in
+      \"*\") m="${m:1:${#m}-2}" ;;                        # "NAME=v": v as in NAME="v"
+      \'*) m="${m:1}"; m="${m%%=*}='${m#*=}" ;;            # 'NAME=v': literal, as NAME='v'
+      \\*) m="${m:1}" ;;
+    esac
+    id_noop "$m" || { ID_SET=1; break; }
+    id_ok=$((id_ok + 1))
+  done < <(printf '%s' "$DV" | grep -Eo -- "(^|[^A-Za-z0-9_\"'\\\\])[\"'\\\\]?(${IDN})(\[[^]]*\])?\+?=[^[:space:];&|()<>]*" || true)
+  (( id_ok >= id_all )) || ID_SET=1
+fi
+if (( ! ID_SET )) && hasid "${B}(export|declare|typeset)[[:space:]][^;&|]*(${IDN})([^A-Za-z0-9_]|$)"; then
+  while IFS= read -r m; do      # export -n, declare +x / -n / -g ...: only -p and -x are no-ops
+    read -ra W <<<"$m" || true
+    for w in "${W[@]:1}"; do [[ "$w" == [-+]* && ! "$w" =~ ^-[px]+$ ]] && { ID_SET=1; break; }; done
+  done < <(printf '%s' "$IDV" | grep -Eo -- "${B}(export|declare|typeset)[[:space:]][^;&|]*" || true)
+fi
+if (( ID_SET )) \
+   || hasid "${B}(read|readarray|mapfile|getopts|let|local|readonly)[[:space:]]([^;&|]*[^A-Za-z0-9_\$\{])?(${IDN})([^A-Za-z0-9_]|$)" \
+   || hasid "${B}(for|select)[[:space:]]+(${IDN})([^A-Za-z0-9_]|$)" \
+   || hasid "${B}printf[[:space:]][^;&|]*-v[[:space:]]*(${IDN})([^A-Za-z0-9_]|$)" \
+   || hasid "${B}unset[[:space:]][^;&|]*((${IDN})|AILAB_\*|\\$\{!|\\$\(|\`)" \
+   || hasid "${B}env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*u[[:space:]]*|--unset[= ])(${IDN})" \
    || { hasid "${B}([^[:space:];&|]*/)?claude([[:space:]]|$)" \
-        && hasid "${B}(env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*i[a-zA-Z]*|-|--ignore-environment)|exec[[:space:]]+-[a-zA-Z]*c[a-zA-Z]*|systemd-run)([[:space:]]|$)"; } \
-   || hasid '(^|[^A-Za-z0-9_${])CLAUDE_PLUGIN_(ROOT|DATA)([^A-Za-z0-9_]|$)'; then   # printf -v, read, export, declare ...
-  ask_later "overriding the plugin's session or scratch identity (AILAB_*/CLAUDE_CODE_SESSION_ID/CLAUDE_PLUGIN_*)."
+        && hasid "${B}(env[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*i[a-zA-Z]*|-|--ignore-environment)|exec[[:space:]]+-[a-zA-Z]*c[a-zA-Z]*|systemd-run)([[:space:]]|$)"; }; then
+  ask_later "overriding the plugin's session or scratch identity (AILAB_*/CLAUDE_CODE_SESSION_ID/CLAUDE_PLUGIN_*). They are already set in every Bash command, also in subagents: use \"\$AILAB_PLUGIN_ROOT\" as it is."
 fi
 # 0.2.3: Claude started with another home or configuration directory, or in bare mode,
 # loads no plugin hooks.
@@ -694,8 +767,31 @@ SCRATCH_ROOT="${AILAB_SCRATCH_ROOT%/}"
 # mktemp aborts the shell instead of deleting "/...".
 declare -A RVAR=() RTMP=()
 RESOLVE=1
+PWD_FREE=1; has "(^|[^A-Za-z0-9_])PWD(\+|:)?=|${B}(pushd|popd|read|readarray|mapfile|printf|declare|typeset|local|export|unset|for|select)[[:space:]][^;&|]*PWD" && PWD_FREE=0
 has "(^|[;&|(])[[:space:]]*(eval|source|\.)[[:space:]]" && RESOLVE=0
-has "${B}(declare|local|typeset)[[:space:]]+-[a-zA-Z]*n" && RESOLVE=0
+# 0.2.4: a nameref in any option group (declare -g -n r=W) and any IFS (word splitting
+# changes what an unquoted $W names) stop resolution; CDPATH stops $PWD (cd foo may go
+# elsewhere).
+has "${B}(declare|local|typeset)[[:space:]]([^;&|]*[[:space:]])?[-+][a-zA-Z]*n" && RESOLVE=0
+has "(^|[^A-Za-z0-9_])IFS([^A-Za-z0-9_]|$)" && RESOLVE=0
+has "(^|[^A-Za-z0-9_])CDPATH([^A-Za-z0-9_]|$)|cdable_vars" && PWD_FREE=0
+[[ -n "${CDPATH:-}" ]] && PWD_FREE=0
+# 0.2.4: a command that makes a symlink (ln; cp -s, or cp -a/-d/-P that keeps one) may lead
+# a later delete out of a temporary workspace
+# (ln -s /srv/x <scratch>/l && rm -rf <scratch>/l/*). After one, the workspace shortcut
+# (own_scratch) holds only while every directory the path passes through already exists as
+# itself (not a directory replaced by a link in the same command: README limitation); with a
+# loop, a function, a trap, coproc, a process substitution, a pipe or a background job the
+# order is unknown and it does not hold. Matched without quotes and backslashes (FQ:
+# ln "-s", \ln) and by path (/bin/ln).
+FQ="${FLAT//[\"\'\\]/}"
+hasq() { printf '%s' "$FQ" | grep -Eq -- "$1"; }
+CWB='(^|[[:space:];&|(`!{/])'
+LINK_RE="${CWB}ln([[:space:]]|$)|${CWB}cp[[:space:]]([^;&|]*[[:space:]])?(-[a-zA-Z]*[sadP][a-zA-Z]*|--(sy|ar|no-d)[a-z-]*)([[:space:]=]|$)"
+LINK_MADE=0 LINK_SEQ=1
+hasq "$LINK_RE" && LINK_MADE=1
+hasq "${B}(trap|coproc)[[:space:]]|[<>]\(" && LINK_SEQ=0
+LOOP_RE="${B}(for|while|until|select|function)[[:space:]]|\(\)"   # a loop or function started before a delete
 TOPLEVEL=1; DQ=0; SQ=0; BQ=0; PD=0; BR=0
 SAFE_VALUE='^[A-Za-z0-9_./@%+,:=-]*$'
 SAFE_WORD='^[]A-Za-z0-9_./@%+,:=*?[-]*$'
@@ -709,25 +805,39 @@ SEP_B="" SEP_A="" CHAIN=1
 declare -A COND=()
 
 # var_trusted <name> : exactly one binding in the whole command, never bound by
-# for/read/export/... and not an array (where it may be bound: note_assignments).
+# for/read/declare/... and not an array (where it may be bound: note_assignments).
+# 0.2.4: export does not change a value (export X=/abs/path binds like X=/abs/path).
 var_trusted() {
   local n="$1"
   (( $(printf '%s' "$FLAT" | grep -Eo "(^|[^A-Za-z0-9_])${n}(\+|:)?=" | wc -l) == 1 )) || return 1
-  has "${B}(for|select|read|readarray|mapfile|getopts|unset|local|declare|typeset|export|readonly|let)([[:space:]][^;&|]*)?[[:space:]]${n}([^A-Za-z0-9_]|$)" && return 1
-  has "${B}printf[[:space:]][^;&|]*-v[[:space:]]*${n}([^A-Za-z0-9_]|$)" && return 1
-  has "(^|[^A-Za-z0-9_])${n}\[" && return 1
-  has "\(\([^)]*(^|[^A-Za-z0-9_])${n}([^A-Za-z0-9_]|$)" && return 1
-  return 0
+  ! rebound "$n" && ! hasq "${B}(for|select)[[:space:]]+${n}([^A-Za-z0-9_]|$)"
+}
+
+# rebound <name> (0.2.4) : a builtin other than NAME=value or a for loop may set the name
+# (read, mapfile, printf -v, declare, unset, coproc, wait -p, NAME[i]=, (( )) ...), also
+# when the name is quoted or escaped (printf -v "m").
+rebound() {
+  local n="$1" x
+  for x in "${B}(read|readarray|mapfile|getopts|unset|local|declare|typeset|readonly|let|coproc|wait)([[:space:]][^;&|]*)?[[:space:]]${n}([^A-Za-z0-9_]|$)" \
+           "${B}printf[[:space:]][^;&|]*-v[[:space:]]*${n}([^A-Za-z0-9_]|$)" \
+           "(^|[^A-Za-z0-9_])${n}\[" "\(\([^)]*(^|[^A-Za-z0-9_])${n}([^A-Za-z0-9_]|$)"; do
+    has "$x" || hasq "$x" && return 0
+  done
+  return 1
 }
 
 # resolve_word <word> : prints the word with $NAME, ${NAME} and ${NAME:?...}
-# replaced by resolved values; fails on any other expansion.
+# replaced by resolved values; fails on any other expansion. 0.2.4: $PWD is the
+# working directory while the guard follows every cd (CWD_SURE) and nothing sets PWD.
 resolve_word() {
   local w="$1" out="" lit
   local re1='^\$\{([A-Za-z_][A-Za-z0-9_]*)(:\?[^}]*)?\}' re2='^\$([A-Za-z_][A-Za-z0-9_]*)'
   while [[ -n "$w" ]]; do
     if [[ "$w" == \$* ]]; then
       [[ "$w" =~ $re1 || "$w" =~ $re2 ]] || return 1
+      if [[ "${BASH_REMATCH[1]}" == PWD && -z "${RVAR[PWD]+set}" ]] && (( CWD_SURE && PWD_FREE )); then
+        out+="$EFF_CWD"; w="${w:${#BASH_REMATCH[0]}}"; continue
+      fi
       [[ -n "${RVAR[${BASH_REMATCH[1]}]+set}" ]] || return 1
       [[ -n "${RTMP[${BASH_REMATCH[1]}]+set}" && -z "${BASH_REMATCH[2]:-}" ]] && return 1
       out+="${RVAR[${BASH_REMATCH[1]}]}"; w="${w:${#BASH_REMATCH[0]}}"
@@ -766,6 +876,9 @@ note_assignments() {
   done
   [[ "${toks[0]:-}" == *'()'* ]] && TOPLEVEL=0
   s="${seg#"${seg%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"
+  if [[ "${toks[0]:-}" == export && ${#toks[@]} -gt 1 && "${toks[1]}" != -* ]]; then   # 0.2.4
+    toks=("${toks[@]:1}"); s="${s#export}"; s="${s#"${s%%[![:space:]]*}"}"
+  fi
   if (( RESOLVE && TOPLEVEL && clean && bind && BR == 0 )) \
      && [[ "$s" =~ $re_mk && "${BASH_REMATCH[2]}" == "${BASH_REMATCH[4]}" ]]; then
     n="${BASH_REMATCH[1]}"; mk="${BASH_REMATCH[3]}"
@@ -868,6 +981,88 @@ var_hint_own() {
   printf '%s' "$SEEN" | grep -Eq "(^|[^A-Za-z0-9_])${n}=|${B}for[[:space:]]+${n}[[:space:]]+in[[:space:]]"
 }
 
+# in_loop_body <name> (0.2.4) : the current segment runs inside the body of a
+# `for <name>` loop (not select: an invalid reply runs the body with it empty) (after its do, before its done; other loops may nest), so the
+# variable holds one of that loop's words there, in whatever shell the loop runs. Sets
+# LOOP_AT to the index of that loop's segment. A use after the loop, after a nested loop
+# on the same name has ended, or of a loop run in a subshell, function, pipeline or
+# skipped list, does not count.
+LOOP_AT=-1
+in_loop_body() {
+  local j d=0 w at=-1 atd=0
+  for (( j = 0; j <= si; j++ )); do
+    w="${SEGS[j]:1}"; w="${w#"${w%%[![:space:]\(\{\!]*}"}"
+    case "$w" in
+      do|do[[:space:]]*) d=$((d + 1)) ;;
+      done|done[[:space:]\)\}\;\|\&\<\>]*) (( at >= 0 && d == atd )) && at=-1; d=$((d - 1)) ;;
+    esac
+    [[ "$w" =~ ^(do|then|else)[[:space:]]+(.*)$ ]] && w="${BASH_REMATCH[2]}"
+    w="${w#"${w%%[![:space:]\(\{\!]*}"}"
+    [[ "$w" =~ ^for[[:space:]]+$1([[:space:]]|$) ]] && { at=$j; atd=$((d + 1)); }
+  done
+  (( at >= 0 && d >= atd )) || return 1
+  LOOP_AT=$at
+}
+
+# loop_cds (0.2.4) : the body of the loop at LOOP_AT changes directory, so a later pass
+# of the loop runs elsewhere (a cd before the loop is followed as usual).
+loop_cds() {
+  local j d=0 w
+  for (( j = LOOP_AT + 1; j < ${#SEGS[@]}; j++ )); do
+    w="${SEGS[j]:1}"; w="${w#"${w%%[![:space:]\(\{\!]*}"}"
+    case "$w" in
+      done|done[[:space:]\)\}\;\|\&\<\>]*) d=$((d - 1)); (( d > 0 )) || return 1; continue ;;
+      do|do[[:space:]]*) d=$((d + 1)) ;;
+    esac
+    [[ "$w" =~ (^|[[:space:]\(\{])(cd|pushd|popd)([[:space:]]|$) ]] && return 0
+  done
+  return 1
+}
+
+# for_expand <word> (0.2.4) : the word once for each value of the loop variable in it,
+# one per line: `for m in mut1 mut2; do rm -rf "$m"; done` deletes mut1 and mut2. Only
+# inside the body of a loop on that variable (in_loop_body), with the words of that loop's
+# list (plain words, quotes around a word allowed), when nothing else binds it; every other
+# expansion in the word must resolve. A relative value does not resolve when the loop
+# changes directory (loop_cds).
+for_expand() {
+  local w="$1" n="" m x v out="" saved had=0 words=() rest="$1" lcd
+  local re='\$\{?([A-Za-z_][A-Za-z0-9_]*)'
+  # the loop variable is the one variable of the word that is not resolved already
+  # ("$S/run-$d" with S bound earlier)
+  while [[ "$rest" =~ $re ]]; do
+    x="${BASH_REMATCH[1]}"; rest="${rest#*"${BASH_REMATCH[0]}"}"
+    [[ -n "${RVAR[$x]+set}" || "$x" == "$n" ]] && continue
+    [[ "$x" == PWD ]] && (( CWD_SURE && PWD_FREE )) && continue
+    [[ -z "$n" ]] || return 1
+    n="$x"
+  done
+  [[ -n "$n" ]] || return 1
+  # nothing else binds it, and this loop is the only for/select on it (a trap or function
+  # defined in its body may run under a later loop)
+  has "(^|[^A-Za-z0-9_])${n}(\+|:)?=" || hasq "(^|[^A-Za-z0-9_])${n}(\+|:)?=" || rebound "$n" && return 1
+  hasq "${B}(trap|function)[[:space:]]|\(\)" && (( $(printf '%s' "$FQ" | grep -Eo -- "${B}(for|select)[[:space:]]+${n}([^A-Za-z0-9_]|$)" | wc -l) > 1 )) && return 1
+  in_loop_body "$n" || return 1
+  m="${SEGS[LOOP_AT]:1}"; m="${m#"${m%%[![:space:]\(\{\!]*}"}"
+  [[ "$m" =~ ^(do|then|else)[[:space:]]+(.*)$ ]] && m="${BASH_REMATCH[2]}"
+  m="${m#"${m%%[![:space:]\(\{\!]*}"}"
+  [[ "$m" =~ ^for[[:space:]]+${n}[[:space:]]+in[[:space:]]+(.+)$ ]] || return 1
+  read -ra words <<<"${BASH_REMATCH[1]}" || return 1
+  ((${#words[@]})) || return 1
+  saved="${RVAR[$n]-}"; lcd=0; loop_cds && lcd=1
+  for x in "${words[@]}"; do
+    [[ "$x" == \"*\" || "$x" == \'*\' ]] && (( ${#x} >= 2 )) && x="${x:1:${#x}-2}"
+    [[ -n "$x" && "$x" =~ $SAFE_VALUE ]] || { had=1; break; }
+    RVAR[$n]="$x"
+    v="$(resolve_word "$w")" || { had=1; break; }
+    [[ "$v" == /* ]] || (( ! lcd )) || { had=1; break; }
+    out+="$v"$'\n'
+  done
+  unset "RVAR[$n]"; [[ -n "$saved" ]] && RVAR[$n]="$saved"
+  (( ! had )) || return 1
+  printf '%s' "$out"
+}
+
 depth_of() { local p="${1%/}" s; [[ -z "$p" ]] && { echo 0; return; }; s="${p//[^\/]/}"; echo "${#s}"; }
 
 is_git_internal() { [[ "$1" == */.git || "$1" == */.git/* ]]; }
@@ -875,15 +1070,37 @@ is_git_internal() { [[ "$1" == */.git || "$1" == */.git/* ]]; }
 is_claude_settings() { [[ "$1" == */.claude/settings.json || "$1" == */.claude/settings.local.json ]]; }
 ASK_SETTINGS="changing Claude Code settings from a shell command (hooks and permission rules live there)"
 
-# own_scratch <abs-path> : inside this session's plugin scratch, or strictly
-# inside this session's Claude Code scratchpad
-# (/tmp/claude-<uid>/<project>/<session-id>/scratchpad/...).
+# own_scratch <abs-path> : one of this session's temporary workspaces or inside one
+# (own_temp in lib/common.sh: plugin scratch, Claude Code scratchpad in the 2.1.33x
+# layout <tmp>/claude-<uid>/s/<n>/scratchpad or the older one).
+# OWN_TRAV=1: the path itself is passed through as well (the directory of a glob, a path
+# with a trailing slash, a chmod or worktree target).
+OWN_TRAV=0
 own_scratch() {
-  local p="${1%/}"
-  [[ "$SID" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-  path_under "$p" "$SCRATCH_ROOT/$SID" && return 0
-  [[ "$p" =~ ^/tmp/claude-[0-9]+/[^/]+/([^/]+)/scratchpad/. && "${BASH_REMATCH[1]}" == "$SID" ]]
+  local p="$1" r q c rest before
+  own_temp "$p" || return 1
+  (( LINK_MADE )) || return 0
+  case "${verb:-}" in rm|unlink|shred|find|chmod|git) ;; *) return 0 ;; esac   # what can pass through a link
+  # in a known order only a link maker before this delete counts; with a loop, trap, coproc,
+  # process substitution, pipe or background job any one does. A link made at any time can
+  # only stand where nothing exists now, so the check below covers every order.
+  before="$(printf '%s' "${SEEN%"$seg;"}" | tr -d "\"'\\\\")"
+  if (( LINK_SEQ )) && ! printf '%s' "$before" | grep -Eq -- "$LOOP_RE"; then
+    printf '%s' "$before" | grep -Eq -- "$LINK_RE" || return 0
+  fi
+  r="$(own_temp_root "$p")" && [[ "$p" == "$r" || "$p" == "$r"/* ]] || return 1
+  rest="${p#"$r"}"; rest="${rest#/}"
+  (( OWN_TRAV )) || { [[ "$rest" == */* ]] && rest="${rest%/*}" || rest=""; }
+  q="$r"; [[ -e "$q" && ! -L "$q" ]] || return 1
+  while [[ -n "$rest" ]]; do
+    c="${rest%%/*}"; [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    q="$q/$c"; [[ -e "$q" && ! -L "$q" ]] || return 1
+  done
 }
+
+# brace_word <raw word> (0.2.4) : the shell expands a brace in it ({a,../..}, {1..3}), so
+# the path written is not the path deleted
+brace_word() { [[ "$1" =~ \{[^}]*(,|\.\.)[^}]*\} ]]; }
 
 # scratch_decision <abs-path> : allow | ask | deny | "" (not a scratch area)
 scratch_decision() {
@@ -1285,25 +1502,137 @@ claude_granted() {
 }
 
 # worktree_scratch <tokens after git> (0.2.3) : `git [-C <dir>] worktree remove
-# [-f] <absolute path>` of a worktree inside this session's own scratch.
+# [-f] <path>` of a worktree inside this session's own scratch. 0.2.4: also a path that
+# starts with ./ or ../, from the directory the command is known to be in (or -C).
 worktree_scratch() {
-  local t p=""
-  while [[ "${1:-}" == -C && -n "${2:-}" ]]; do shift 2; done
+  local t p="" base=""
+  (( CWD_SURE && PWD_FREE )) && base="$EFF_CWD"
+  while [[ "${1:-}" == -C && -n "${2:-}" ]]; do
+    t="$(resolve_word "$2")" || return 1
+    if [[ "$t" == /* ]]; then base="$t"; elif [[ -n "$base" ]]; then base="$base/$t"; fi
+    shift 2
+  done
   [[ "${1:-}" == worktree && "${2:-}" == remove ]] || return 1
   shift 2
   for t in "$@"; do
     case "$t" in -f|--force) ;; -*) return 1 ;; *) [[ -z "$p" ]] || return 1; p="$t" ;; esac
   done
   [[ -n "$p" ]] && p="$(resolve_word "$p")" || return 1
-  [[ "$p" == /* ]] || return 1      # git matches a relative <worktree> as a suffix of any worktree path
-  own_scratch "$(abs_path "$p" /)"
+  # git matches a relative <worktree> as a suffix of any worktree path first; a path that
+  # starts with ./ or ../ is no suffix of a recorded (absolute, normalized) worktree path
+  if [[ "$p" == ./* || "$p" == ../* ]]; then [[ -n "$base" ]] || return 1; p="$base/$p"; fi
+  [[ "$p" == /* && "$p" != *[\*\?\[\{]* ]] || return 1
+  OWN_TRAV=1 own_scratch "$(abs_path "$p" /)"
 }
 
 # 0.2.3: segments come from DV (grep and rg arguments are data, so
 # `grep -E "x|rm -rf /tmp/y"` is one segment) and each starts with a marker for
 # the separator before it (\x06 none, \x01 &&, \x02 ||, \x03 ;, \x04 |, \x05 &).
-SEGMENTS=$'\x06'"$(printf '%s' "$DV" | sed -E -e 's/>\|/>/g' -e 's/&&/\n\x01/g' -e 's/\|\|/\n\x02/g' -e 's/;/\n\x03/g' -e 's/\|/\n\x04/g' -e 's/([^<>&])&([^>&]|$)/\1\n\x05\2/g' -e 's/([^<>&\x05])&([^>&]|$)/\1\n\x05\2/g')"
-mapfile -t SEGS <<<"$SEGMENTS"
+# 0.2.4: ; & | inside a quoted string are text (mask_data_quotes) when no piece after
+# them starts like a command (cmd_piece), so the operands of `sed -E 's/(a|b){1,3}/x/' f`,
+# `sed -i 's/a/b/; s/c/d/' f` or `jq '.a | .b' f` are read and the pieces are not
+# commands (they asked: a brace expansion in a command name ...). A string that can run as
+# shell code is still cut as before: with a command-like piece, after a shell, interpreter,
+# ssh or other runner in the same command (bash -c "a; rm -rf x", ssh h 'a; b'), after -c
+# or eval, in trap, with a command substitution in it, or when a pipe feeds a runner.
+# mask_data_quotes <text> : ; & | in those quoted strings become \x0e \x0f \x10; the
+# text unchanged (every quote cut, as in 0.2.3) where the quoting is not followed:
+# $'...', backticks, a ${...} or $(...) in double quotes that holds a quote, $ or
+# backslash, unbalanced quotes, these bytes in the input, more than 4,000 characters.
+# A pattern or file argument of grep, egrep, fgrep or rg (bare or in /bin, /usr/bin,
+# /usr/local/bin) is data even with a runner elsewhere in the command, as in quoted_view
+# (grep -E 'ghp_[A-Za-z0-9]{20,}|BEGIN [A-Z ]*PRIVATE' f; python3 x.py): these programs
+# never run their arguments. Only when grep is the command itself, after assignments,
+# keywords (if, do, !, ...) and env (-i, -0, NAME=value) or xargs (-0, -r, -t, -x, -n1 ...)
+# without other options; never for a here-string (<<<) or a string with $( ) in it.
+# cmd_piece <text> (0.2.4) : 0 when a piece of the text after one of ; & | starts like a
+# shell command (a name, path, assignment, redirection, group, test, quote, escape or
+# expansion). The program the string is given to may run it (tmux, git submodule foreach,
+# a git alias, awk system()), so it is cut as before; programs and patterns without such
+# a piece (s/a/b/; s/c/d/, .a | .b, (a|b){1,3}) stay one argument.
+cmd_piece() {
+  local b="${1//[&|]/;}" p re='^[[:space:]]*([][({!\\"'"'"'$<>~/`]|[0-9]+[<>]|\.{1,2}/|(\.|[A-Za-z_][A-Za-z0-9_.+-]*)([[:space:]<>"'"'"'\\$`?*[]|\{[0-9,]*[^0-9,}]|$)|([A-Za-z_.][A-Za-z0-9_.+-]+|[A-Za-rt-xz_.])(/[A-Za-z0-9_.+-]+)+([[:space:]]|$)|[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=)'
+  while [[ "$b" == *';'* ]]; do
+    b="${b#*;}"; p="${b%%;*}"
+    [[ "$p" =~ $re ]] && return 0
+  done
+  return 1
+}
+mask_data_quotes() {
+  # st/eff: where the command word of this simple command stands (0 not yet, 1 after env,
+  # 2 after xargs, 3 found: eff)
+  local s="$1" out="" c q i n body r run w="" pw="" cw="" rn=0 allrun=0 st=0 eff="" LC_ALL=C
+  n=${#s}
+  (( n <= 4000 )) && [[ "$s" != *[$'\x0e\x0f\x10\x11']* && "$s" == *[\"\']* ]] || { printf '%s' "$s"; return; }
+  # a shell, interpreter or other runner anywhere (| \bash, | while read l; do eval "$l"):
+  # quoted text may reach it, so only grep patterns are masked (the strict 0.2.3 view)
+  printf '%s' "$s" | grep -Eq -- "$RUNNERS" && allrun=1
+  for (( i = 0; i < n; i++ )); do
+    c="${s:i:1}"
+    case "$c" in
+      '\') out+="$c${s:i+1:1}"; w+=x; i=$((i + 1)) ;;
+      '`') printf '%s' "$s"; return ;;
+      \"|\')
+        [[ "$c" == "'" && "$w" == *'$' ]] && { printf '%s' "$s"; return; }
+        r="${w%%[<>]*}"; [[ -n "$r" && "${r##*/}" =~ ^${RUN_NAMES}$ ]] && rn=1
+        q="$c"; body=""; run=0
+        for (( i++; i < n; i++ )); do
+          c="${s:i:1}"
+          [[ "$c" == "$q" ]] && break
+          if [[ "$q" == '"' ]]; then
+            if [[ "$c" == '\' ]]; then body+="$c${s:i+1:1}"; i=$((i + 1)); continue; fi
+            [[ "$c" == '`' ]] && { printf '%s' "$s"; return; }
+            if [[ "$c${s:i+1:1}" == '$(' ]]; then
+              r="${s:i+2}"; r="${r%%)*}"
+              [[ "$r" == *[\"\'\`\(\\]* ]] && { printf '%s' "$s"; return; }
+              body+="\$($r)"; i=$((i + ${#r} + 2)); run=1; continue
+            fi
+            if [[ "$c${s:i+1:1}" == '${' ]]; then
+              r="${s:i+1}"; r="${r%%\}*}"; [[ "$r" == *[\"\'\`\$\\]* ]] && { printf '%s' "$s"; return; }
+            fi
+            [[ "$c${s:i+1:1}" == '$[' ]] && { printf '%s' "$s"; return; }   # $[ ... ] parses quotes of its own
+          fi
+          body+="$c"
+        done
+        (( i < n )) || { printf '%s' "$s"; return; }
+        if (( run || st != 3 )) || [[ ! "$eff" =~ ^(/usr/bin/|/bin/|/usr/local/bin/)?([ef]?grep|rg)$ || "$w$pw" == *'<'* ]] \
+           && { (( allrun || run || rn || PIPE_RUN )) || cmd_piece "$body" || [[ "${cw##*/}" == trap || ( -z "$w" && "$pw" =~ ^(-[a-zA-Z]*c|eval)$ ) ]]; }; then
+          out+="$q$body$q"                                # it can run: cut as before
+        else
+          body="${body//;/$'\x0e'}"; body="${body//&/$'\x0f'}"; body="${body//|/$'\x10'}"; out+="$q${body// /$'\x11'}$q"
+        fi
+        w+=x ;;
+      *)
+        if [[ "$c" == [[:space:]] ]]; then
+          if [[ -n "$w" ]]; then
+            [[ -z "$cw" ]] && cw="$w"
+            r="${w%%[<>]*}"; [[ -n "$r" && "${r##*/}" =~ ^${RUN_NAMES}$ ]] && rn=1
+            pw="$w"
+            case "$st" in
+              0) [[ "$w" =~ ^([A-Za-z_][A-Za-z0-9_]*=.*|\{|!|if|then|elif|else|do|while|until|time)$ ]] \
+                   || case "${w##*/}" in env) st=1 ;; xargs) st=2 ;; *) eff="$w"; st=3 ;; esac ;;
+              1) [[ "$w" =~ ^(-[i0]+|--ignore-environment|--null|--|[A-Za-z_][A-Za-z0-9_]*=.*)$ ]] || { eff="$w"; st=3; } ;;
+              2) [[ "$w" =~ ^(-[0rtx]+|-[nPLs][0-9]+|--null|--no-run-if-empty|--verbose)$ ]] || { eff="$w"; st=3; } ;;
+            esac
+          fi
+          w=""
+          [[ "$c" == $'\n' ]] && { st=0; eff=""; }       # a newline ends the command
+        elif [[ "$c" == [\;\&\|\(\)] ]]; then pw=""; w=""; cw=""; rn=0; st=0; eff=""
+        elif [[ ( "$c" == '#' && -z "$w" ) || ( "$c" == [\[\{\(] && "$w" == *'$' ) ]]; then
+          printf '%s' "$s"; return                       # a comment (quotes in it are text), $[ ${ $(
+        else w+="$c"; fi
+        out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+SEGMENTS=$'\x06'"$(mask_data_quotes "$DV" | sed -E -e 's/>\|/>/g' -e 's/&&/\n\x01/g' -e 's/\|\|/\n\x02/g' -e 's/;/\n\x03/g' -e 's/\|/\n\x04/g' -e 's/([^<>&])&([^>&]|$)/\1\n\x05\2/g' -e 's/([^<>&\x05])&([^>&]|$)/\1\n\x05\2/g' | tr '\016\017\020' ';&|')"
+mapfile -t SEGS <<<"$SEGMENTS"   # \x11: a space inside a data string (restored per word)
+# a symlink maker in a pipeline or a background job may run after a later segment
+for (( li = 0; li < ${#SEGS[@]}; li++ )); do
+  nx="${SEGS[li+1]-}"; [[ "${SEGS[li]:0:1}" == $'\x04' || "${nx:0:1}" == [$'\x04\x05'] ]] || continue
+  printf '%s' "${SEGS[li]:1}" | tr -d "\"'\\\\" | grep -Eq -- "$LINK_RE" && { LINK_SEQ=0; break; }
+done
 nseg="$(printf '%s\n' "${SEGS[@]}" | grep -c '[^[:cntrl:]]' || true)"
 if (( nseg > 300 )); then
   emit_ask guard-bash "Owner confirmation needed: command has $nseg segments, too large to inspect reliably." "$CMD"
@@ -1313,8 +1642,9 @@ sep_of() { # <marker> : sets SEP
 }
 
 SEEN=""   # segments up to the current one (bindings before a use)
+CD_MAYFAIL=0
 for (( si = 0; si < ${#SEGS[@]}; si++ )); do
-  seg="${SEGS[si]:1}"; next="${SEGS[si+1]-}"
+  segm="${SEGS[si]:1}"; seg="${segm//$'\x11'/ }"; next="${SEGS[si+1]-}"
   sep_of "${SEGS[si]:0:1}"; SEP_B="$SEP"
   sep_of "${next:0:1}"; SEP_A="$SEP"
   # A list ends at ; & or newline, and || may skip what came before: bindings
@@ -1324,10 +1654,12 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
     COND=()
   fi
   case "$SEP_B" in ""|";"|"&") CHAIN=1 ;; "||"|"|") CHAIN=0 ;; esac
+  [[ "$SEP_B" != "&&" ]] && (( CD_MAYFAIL )) && { CWD_SURE=0; CD_MAYFAIL=0; }
   SEEN+="$seg;"
   note_assignments "$seg"
-  read -ra T <<<"$seg" || true
+  read -ra T <<<"$segm" || true
   ((${#T[@]})) || continue
+  T=("${T[@]//$'\x11'/ }")
   [[ "${T[0]}" == \{*,* ]] || T[0]="${T[0]#[({]}"   # {rm,-rf,x} is no group
   [[ -z "${T[0]}" ]] && T=("${T[@]:1}")
   ((${#T[@]})) || continue
@@ -1347,6 +1679,8 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
     case "${T[0]}" in
       then|do|else|elif|if|while|until|'!')   # 'for f in x; do rm -rf /srv; done' is still checked
         T=("${T[@]:1}"); changed=1 ;;
+      function)   # 0.2.4: f() { rm -rf /srv; }; f was not checked (0.2.3)
+        T=("${T[@]:2}"); changed=1 ;;
       sudo|doas|nohup|command|exec|time|builtin|stdbuf|env)
         [[ "${T[0]}" == env ]] && ENVSET=1
         T=("${T[@]:1}"); changed=1
@@ -1393,14 +1727,22 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
         elif [[ "${T[0]}" =~ ^([0-9]*|\&)[\<\>] ]]; then     # 0.2.3: >/dev/null rm -rf x, <<< x rm -rf y
           if [[ "${T[0]}" =~ ^([0-9]*|\&)[\<\>]{1,3}[\&\|]?$ ]]; then T=("${T[@]:2}"); else T=("${T[@]:1}"); fi; changed=1
         elif [[ "${T[0]}" =~ ^([A-Za-z0-9_./-]+)[\<\>] ]]; then T[0]="${BASH_REMATCH[1]}"; changed=1   # rm>/dev/null -rf x
+        elif [[ "${T[0]}" =~ ^([A-Za-z_][A-Za-z0-9_:.-]*)?(\(\))?[\{\(]?$ && "${T[0]}" == *[\(\{]* ]]; then
+          T=("${T[@]:1}"); changed=1   # f() {, f(){, { or ( before the body
         fi ;;
     esac
   done
   ((${#T[@]})) || { check_redirects "$seg"; continue; }
-  [[ "${T[0]}" == *\{*,*\}* ]] && ask_later "a brace expansion builds the command name (${T[0]})."
+  # 0.2.4: parentheses around the word ({rm,-rf,x}) and escaped characters do not count;
+  # a word that still holds a parenthesis cannot run as a command (a cut piece of
+  # python3 -c "a; print({1,2})" or sed -E 's/(a|b){1,3}/x/').
+  bw="${T[0]}"; while [[ "$bw" == \(* ]]; do bw="${bw#\(}"; done
+  while [[ "$bw" == *[\)\;] ]]; do bw="${bw%[\)\;]}"; done
+  bw="${bw//\\?/}"
+  [[ "$bw" == *\{*,*\}* && "${bw%%\{*}" != *[\(\)]* ]] && ask_later "a brace expansion builds the command name (${T[0]})."
   verb="${T[0]#[\"\']}"; verb="${verb%[\"\']}"; verb="${verb##*/}"
-  # Known limitation: segments are cut at every ; & |, also inside a quoted operand, so
-  # the operands after `rm -rf "a;b"` or `sed -i 's/a/b/; s/c/d/'` are not read (README).
+  # Known limitation: a quoted string that can run as shell code (see mask_data_quotes)
+  # is still cut at every ; & | in it, so its pieces are read as commands.
 
   # Flags and operands (quotes stripped per token, no subshells; ARAW: raw operands).
   FLAGS=(); ARGS=(); ARAW=(); OPTV=(); ddash=0 EPROG=0 QEND=0 lasttok=""
@@ -1422,8 +1764,15 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
 
   case "$verb" in
     cd)
-      if ((${#ARGS[@]})) && [[ "${ARGS[0]}" != *'$'* ]]; then EFF_CWD="$(abs_path "${ARGS[0]}" "$EFF_CWD")"; else CWD_SURE=0; fi
+      a="${ARGS[0]-}"
+      # 0.2.4: also a variable bound to a literal earlier in the command (S=/tmp/x; cd $S)
+      [[ "$a" == *'$'* ]] && { (( RESOLVE )) && a="$(resolve_word "$a")" || a=""; }
+      if [[ -n "$a" && "$a" != *'$'* ]]; then EFF_CWD="$(abs_path "$a" "$EFF_CWD")"; else CWD_SURE=0; fi
+      # a cd that fails leaves the shell where it was: past its && chain the cwd is unknown
+      [[ -d "$EFF_CWD" ]] || { [[ "$SEP_A" == "&&" ]] && CD_MAYFAIL=1 || CWD_SURE=0; }
       (( TOPLEVEL && PD == 0 && BR == 0 )) && [[ "$seg" != *[\(\)\{\}]* ]] || CWD_SURE=0 ;;   # in a block or subshell: not followed
+
+    pushd|popd) CWD_SURE=0 ;;   # 0.2.4: the directory stack is not followed
 
     git)
       if (( PUSH_N + MERGE_N )) && git_granted "${T[@]}"; then
@@ -1445,6 +1794,10 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
           if [[ "$w" =~ ^([0-9]*|\&)[\<\>] ]]; then            # > out-$N.txt is no argument
             [[ "$w" =~ ^([0-9]*|\&)[\<\>]{1,3}[\&\|]?$ ]] && skip=1; continue
           fi
+          # 0.2.4: a variable bound to a literal absolute path earlier in the command is
+          # that path (claude -p --plugin-dir "$S/p" asked); any other value (a subcommand
+          # such as plugin, an option, a glob) still counts
+          [[ "$w" == *'$'* ]] && (( RESOLVE )) && r="$(resolve_word "$w")" && [[ "$r" == /* && "$r" != *[\*\?\[]* ]] && continue
           word_scan "$w"; (( DYNU )) || { (( DYN )) && [[ "$U" == [-\$\`]* ]]; } || continue   # 'hi'$X, "$X", "-"$X
           n=1; break
         done
@@ -1466,17 +1819,28 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
         case "$(classify_path "$EFF_CWD")" in immutable|appendonly) deny "deleting files from a generated list inside a protected directory." ;; esac
         ask_later "delete with targets from xargs (not inspectable)."
       fi
-      for a in "${ARGS[@]:-}"; do
+      for (( ai = 0; ai < ${#ARGS[@]}; ai++ )); do
+        a="${ARGS[ai]}"
         [[ -z "$a" ]] && continue
+        if (( recursive )) && brace_word "${ARAW[ai]}"; then UNRESOLVED+=("$a"); continue; fi   # 0.2.4
+        OWN_TRAV=0; [[ "$a" == */ || "$a" == */. ]] && OWN_TRAV=1
         if [[ "$a" == *'$'* || "$a" == *'`'* ]]; then
           if (( RESOLVE )) && r="$(resolve_word "$a")"; then
             a="$r"; [[ -z "$a" ]] && continue
+          elif (( RESOLVE )) && fv="$(for_expand "$a")"; then   # 0.2.4: each value of a for list
+            while IFS= read -r r; do
+              [[ -z "$r" ]] && continue
+              if [[ "$r" == *[\*\?\[]* ]]; then UNRESOLVED+=("$a"); break; fi
+              p="$(abs_path "$r" "$EFF_CWD")"
+              if (( recursive )); then check_recursive_delete "$p" "$a"; else check_target "$p" "delete"; fi
+            done <<<"$fv"
+            continue
           else
             if (( recursive )); then
               if (( RESOLVE )) && { hint_own "$a" || var_hint_own "$a"; }; then
                 REDIRECTS+=("$a")
               else
-                ask_later "recursive delete of an unresolved path '$a' (assign it once earlier in the same command, outside if/for/while blocks: W=/abs/path, or W=\$(mktemp -d <your scratch>/name.XXXXXXXX) used as \"\${W:?}\"; then rm -rf -- \"\${W:?}\" can be checked)."
+                UNRESOLVED+=("$a")   # 0.2.4: the agent rewrites it (below); the owner cannot see more
               fi
             fi
             continue
@@ -1485,7 +1849,7 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
         if [[ "$a" == *[\*\?\[]* ]]; then
           p="$(abs_path "$(glob_base "$a")" "$EFF_CWD")"
           if (( recursive )); then
-            sd="$(scratch_decision "$p")"
+            sd="$(OWN_TRAV=1 scratch_decision "$p")"
             case "$sd" in
               allow) continue ;;
               deny)  deny "recursive wildcard delete in the shared scratch root ('$a')." ;;
@@ -1509,7 +1873,8 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
         fi
         p="$(abs_path "$a" "$EFF_CWD")"
         if (( recursive )); then check_recursive_delete "$p" "$a"; else check_target "$p" "delete"; fi
-      done ;;
+      done
+      OWN_TRAV=0 ;;
 
     find)
       if [[ "$seg" =~ -delete || "$seg" =~ -exec(dir)?[[:space:]]+(sudo[[:space:]]+)?rm ]]; then
@@ -1621,7 +1986,24 @@ for (( si = 0; si < ${#SEGS[@]}; si++ )); do
           (( d == 2 )) && ask_later "recursive $verb on '$p'."
         fi
       done
-      [[ "$seg" =~ (^|[[:space:]])0?777([[:space:]]|$) ]] && ask_later "chmod 777." ;;
+      if [[ "$seg" =~ (^|[[:space:]])0?777([[:space:]]|$) ]]; then
+        # 0.2.4: not for paths inside this session's own temporary workspace (its root is
+        # private, mode 700, so nobody else reaches them); never for the root itself
+        own=0
+        if [[ "$verb" == chmod && ${#ARGS[@]} -ge 2 && "${ARGS[0]}" =~ ^0?777$ ]]; then
+          own=1
+          for (( ai = 1; ai < ${#ARGS[@]}; ai++ )); do
+            # chmod follows a symlink and the shell expands globs and braces: a plain path from
+            # a directory the guard knows; after a symlink maker it must exist now as itself
+            a="${ARGS[ai]}"; [[ "${ARAW[ai]}" != *[\*\?\[\{]* ]] || { own=0; break; }
+            [[ "$a" == *'$'* ]] && { a="$(resolve_word "$a")" || { own=0; break; }; }
+            [[ -n "$a" && "$a" != *[\*\?\[\{]* ]] && { [[ "$a" == /* ]] || (( CWD_SURE && PWD_FREE )); } || { own=0; break; }
+            p="$(abs_path "$a" "$EFF_CWD")"; d="$(own_temp_root "$p")" && [[ "$p" != "$d" ]] \
+              && OWN_TRAV=1 own_scratch "$p" || { own=0; break; }
+          done
+        fi
+        (( own )) || ask_later "chmod 777."
+      fi ;;
 
     sed|perl)
       if [[ "$flagstr" =~ [[:space:]]-[a-zA-Z]*i || "$flagstr" == *" --in-place"* ]]; then
@@ -1672,7 +2054,7 @@ if (( CLAUDE_N > CLAUDE_OK || CLAUDE_SEG > CLAUDE_OK )); then
 elif (( CLAUDE_N )); then
   log_event guard-bash grant "nested claude run covered by an owner authorization" "$CMD"
 fi
-(( WT_N > WT_OK || WT_SEG > WT_OK )) && ask_later "removing a git worktree (only worktrees inside this session's scratch are removed without asking)."
+(( WT_N > WT_OK || WT_SEG > WT_OK )) && ask_later "removing a git worktree (only a worktree inside this session's temp workspaces, named by an absolute path, is removed without asking)."
 
 # Push and merge: ask unless every call was verified against an owner grant.
 if (( PUSH_N )); then
@@ -1694,6 +2076,22 @@ if ((${#REDIRECTS[@]})); then
   log_event guard-bash redirect "scratch cleanup: ${joined% }" "$CMD"
   printf '[ailab-engineering] SCRATCH_CLEANUP_REDIRECT: Unresolvable recursive deletion of %s. If this is task-owned scratch, resolve the absolute target and use "%s/scripts/scratch.sh" clean-path [--missing-ok] <path>... instead (it verifies each path is inside this session'"'"'s scratch, deletes it and writes a receipt). Do not request owner approval for routine scratch cleanup. If the target is not task-owned scratch, write its literal absolute path so the normal rules apply.\n' \
     "${joined% }" "$AILAB_PLUGIN_ROOT" >&2
+  exit 2
+fi
+# 0.2.4: a recursive delete whose target the guard cannot see asked the owner, who sees no
+# more than the guard. Recoverable as well: the agent rewrites the command so that the
+# target is visible, and the normal rules (which ask the owner where it matters) apply.
+if ((${#UNRESOLVED[@]})); then
+  joined="$(printf "'%s' " "${UNRESOLVED[@]}")"
+  log_event guard-bash redirect "unresolved recursive delete: ${joined% }" "$CMD"
+  printf '[ailab-engineering] UNRESOLVED_DELETE_REDIRECT: the guard cannot see what %s will be, so it cannot check this recursive delete. Rewrite the command so that every target is visible and run it again, without asking the owner: write the literal absolute path; or bind it once earlier in the same command, outside if/while blocks (W=/abs/path; rm -rf -- "$W/x"), or as W=$(mktemp -d <scratch>/name.XXXXXXXX) used as "${W:?}"; for loops over plain words are followed. Task scratch: "%s/scripts/scratch.sh" clean-path <abs-path>. Do not switch to another way of deleting to avoid this check.\n' \
+    "${joined% }" "$AILAB_PLUGIN_ROOT" >&2
+  exit 2
+fi
+if (( STAGE_LIST )); then
+  log_event guard-bash redirect "staging a generated list" "$CMD"
+  printf '[ailab-engineering] GIT_STAGE_REDIRECT: the guard cannot see which paths a generated list stages. Do not ask the owner; stage them with "%s/scripts/wp-stage.sh" instead: <list> | wp-stage.sh --stdin (-z for NUL), wp-stage.sh <path>..., or wp-stage.sh --changed. It checks every path against the active work package (scope, protected and secret files, changes that were there before the work package) before it stages anything, prints what it left out, and verifies the staged set; --dry-run shows the result first. Without an active work package name the files: git add -- <file>...\n' \
+    "$AILAB_PLUGIN_ROOT" >&2
   exit 2
 fi
 if ((${#ASKS[@]})); then

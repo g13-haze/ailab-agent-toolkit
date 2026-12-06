@@ -6,10 +6,13 @@
 # -v prints every decision ("<line> <decision> <command>"), for before/after comparisons.
 #
 # Case line:  <expected> TAB <cwd> TAB <command>
-#   expected  allow | ask | deny | redirect   (redirect: SCRATCH_CLEANUP_REDIRECT)
+#   expected  allow | ask | deny | redirect   (redirect: SCRATCH_CLEANUP, UNRESOLVED_DELETE or GIT_STAGE _REDIRECT)
 #   cwd       repo (plain repository) | auth (repository with origin, branch dev) | scratch (own scratch)
 #   command   \n is a newline; @T@ temp root, @SID@ this session's id, @OWN@ this session's
-#             scratch, @CP@ this session's Claude scratchpad, @NS@ another session's id
+#             scratch, @CP@ this session's Claude scratchpad (layout before Claude Code 2.1.33x),
+#             @CPN@ the same in the 2.1.33x layout, @NS@ another session's id, @NSCPN@ its
+#             scratchpad, @PCPN@ the scratchpad of the parent session (see parent), @UID@ the
+#             uid, @PLUGIN@ the plugin directory
 # Directive lines (state for the cases after them):
 #   grant TAB <owner prompt line>           sent to authorize.sh from the auth repository
 #                                           (e.g. "ailab-authorize: push")
@@ -30,7 +33,9 @@ export HOME="$T/home" CLAUDE_PLUGIN_ROOT="$PLUGIN" CLAUDE_PLUGIN_DATA="$T/data" 
        AILAB_SCRATCH_ROOT="$T/scratch" AILAB_GUARD_CONFIG="$T/guard.conf"
 unset AILAB_PLUGIN_ROOT AILAB_DATA_DIR AILAB_SESSION_ID CLAUDE_CODE_SESSION_ID
 SID=4addbc51-ca06-4edb-ac22-1a5560bd30df NS=66c82ace-c549-4631-86e4-f59c7f37d064
-OWN="$T/scratch/$SID" CP="/tmp/claude-4242/-proj/$SID/scratchpad"
+OWN="$T/scratch/$SID" CP="/tmp/claude-$(id -u)/-proj/$SID/scratchpad"
+pad() { echo "/tmp/claude-$(id -u)/s/$(bash -c 'source "$1/lib/common.sh"; claude_scratchpad_id "$2"' _ "$S" "$1")/scratchpad"; }
+CPN="$(pad "$SID")" NSCPN="$(pad "$NS")" PCPN="$(pad parent-session)"
 REPO="$T/work/repo" AR="$T/work/auth"
 mkdir -p "$HOME" "$OWN" "$REPO" "$AR/.claude/wp" "$T/backups" "$T/agent-logs" "$T/prod"
 printf 'immutable  %s\nappendonly %s\nproduction %s\n' "$T/backups" "$T/agent-logs" "$T/prod" >"$AILAB_GUARD_CONFIG"
@@ -46,7 +51,7 @@ decision() { # <command> <cwd>
   out="$(jq -nc --arg c "$1" --arg cwd "$2" --arg s "$SID" \
     '{session_id:$s,cwd:$cwd,hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$c}}' \
     | "$S/guard-bash.sh" 2>"$T/err")"; rc=$?
-  if (( rc == 2 )) && grep -q SCRATCH_CLEANUP_REDIRECT "$T/err"; then echo redirect
+  if (( rc == 2 )) && grep -qE "(SCRATCH_CLEANUP|UNRESOLVED_DELETE|GIT_STAGE)_REDIRECT" "$T/err"; then echo redirect
   elif (( rc == 2 )); then echo deny
   elif [[ "$out" == *'"permissionDecision":"ask"'* ]]; then echo ask
   elif (( rc == 0 )); then echo allow
@@ -65,7 +70,8 @@ while IFS=$'\t' read -r want key cmd || [[ -n "$want" ]]; do
   esac
   case "$key" in auth) cwd="$AR" ;; scratch) cwd="$OWN" ;; *) cwd="$REPO" ;; esac
   cmd="${cmd//@T@/$T}"; cmd="${cmd//@SID@/$SID}"; cmd="${cmd//@OWN@/$OWN}"; cmd="${cmd//@CP@/$CP}"
-  cmd="${cmd//@NS@/$NS}"; cmd="${cmd//\\n/$'\n'}"
+  cmd="${cmd//@CPN@/$CPN}"; cmd="${cmd//@NSCPN@/$NSCPN}"; cmd="${cmd//@PCPN@/$PCPN}"; cmd="${cmd//@UID@/$(id -u)}"
+  cmd="${cmd//@PLUGIN@/$PLUGIN}"; cmd="${cmd//@NS@/$NS}"; cmd="${cmd//\\n/$'\n'}"
   got="$(decision "$cmd" "$cwd")"
   (( VERBOSE )) && printf '%-4s %-8s %s\n' "$n" "$got" "${cmd//$'\n'/\\n}"
   if [[ "$got" == "$want" ]]; then PASS=$((PASS + 1))

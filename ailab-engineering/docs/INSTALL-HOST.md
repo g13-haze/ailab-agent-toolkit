@@ -1,4 +1,16 @@
-# Installing ailab-engineering 0.2.3 on example host — discover, update, verify, roll back
+# Installing ailab-engineering 0.2.4 on example host — discover, update, verify, roll back
+
+## Updating from 0.2.3 to 0.2.4
+
+The steps below name the new release `0.2.4`. They were first written for the update over
+0.1.7 and keep that wording for the rollback point: for 0.2.4 over a running 0.2.3, the
+rollback point is the running `0.2.3` wherever they name `0.1.7` (step 3 copies it, step 7
+restores it; 0.2.3 has the verification tools and `--expect-version`, so its tree can also
+be verified with its own `install/verify-install.sh`). 0.2.4 changes no hook
+event, no settings file and no plugin data format: an update and a rollback are the same
+tree copy as before, and grants, guard.log and receipts carry over. After the update,
+`bash tests/evals/live-smoke.sh` (owner-run, one bounded headless session) checks the
+routine steps end to end; it must report `owner asks during the run: 0`.
 
 Owner-run procedure; no agent runs it. Steps 1–3 only read, test and copy into a new
 release directory. From step 4 on, every change has a verification command and a way
@@ -26,7 +38,7 @@ them.
    `uninstall`. This guide uses neither. If you ever need them, back that directory up
    first and use `uninstall --keep-data`.
 
-Verification tools in the 0.2.3 release (both read-only):
+Verification tools in the 0.2.4 release (both read-only):
 
 - `install/verify-install.sh` prints PASS / FAIL / NOT VERIFIED for:
   - the source version;
@@ -35,18 +47,18 @@ Verification tools in the 0.2.3 release (both read-only):
   - where the marketplace is registered.
 
   It is self-contained, so it also checks a 0.1.7 tree, and inside the container it runs through stdin (`docker exec -i … bash -s -- …`).
-- `install/install.sh --expect-version 0.2.3` refuses to change anything unless the tree it runs from is 0.2.3, and verifies the result afterwards.
+- `install/install.sh --expect-version 0.2.4` refuses to change anything unless the tree it runs from is 0.2.4, and verifies the result afterwards.
 
 ## Variables (set them in every shell you use; confirm each in step 2)
 
 ```bash
-PKG=/path/to/acceptance-0.2.3/source             # "source" folder of the unpacked acceptance package
+PKG=/path/to/acceptance-0.2.4/source             # "source" folder of the unpacked acceptance package
 EGM=/srv/agents/tools/ailab-engineering       # host checkout (audits); the 0.1.7 README named /srv/agents/projects/...
 C=agent-long                                     # also agent-fast if it runs Claude Code
 CPATH=/opt/ailab-engineering                  # path inside the container (0.1.7 README)
 CUSER=<user that runs Claude Code in the container>
 REL=/srv/agents/releases/ailab-engineering       # release copies, outside $EGM, writable only by root
-V="$REL/0.2.3/install/verify-install.sh"
+V="$REL/0.2.4/install/verify-install.sh"
 TS=$(cat "$REL/TS" 2>/dev/null || date -u +%Y%m%dT%H%M%SZ)   # the same value in every later shell (saved in step 1)
 ```
 
@@ -57,20 +69,20 @@ against its manifest before you use it.
 
 ```bash
 install -d -m 0755 -o root -g root "${REL:?}" && echo "$TS" > "$REL/TS"
-cd "${PKG:?}" && sha256sum -c ailab-engineering-0.2.3.tar.gz.sha256 && mkdir "$REL/0.2.3" && \
-  tar --no-same-owner -xzf ailab-engineering-0.2.3.tar.gz -C "$REL/0.2.3" --strip-components=1
-bash "$V" --print-manifest "$REL/0.2.3" > "$REL/0.2.3.manifest" && \
-  diff "$PKG/ailab-engineering-0.2.3.manifest" "$REL/0.2.3.manifest" && echo RELEASE-0.2.3-OK
+cd "${PKG:?}" && sha256sum -c ailab-engineering-0.2.4.tar.gz.sha256 && mkdir "$REL/0.2.4" && \
+  tar --no-same-owner -xzf ailab-engineering-0.2.4.tar.gz -C "$REL/0.2.4" --strip-components=1
+bash "$V" --print-manifest "$REL/0.2.4" > "$REL/0.2.4.manifest" && \
+  diff "$PKG/ailab-engineering-0.2.4.manifest" "$REL/0.2.4.manifest" && echo RELEASE-0.2.4-OK
 ```
 
 Test the release where it will run before anything goes live. A dry run checks
 prerequisites, runs all tests and validates the plugin; it changes nothing.
 
 ```bash
-bash "$REL/0.2.3/install/install.sh" --dry-run                  # on the host, as the user that runs Claude Code
-docker exec "$C" test ! -e /tmp/ailab-0.2.3-test && docker cp "$REL/0.2.3" "$C:/tmp/ailab-0.2.3-test" && \
-  docker exec -it -u "$CUSER" "$C" bash -lc 'bash /tmp/ailab-0.2.3-test/install/install.sh --dry-run'
-docker exec -u 0 "$C" rm -r /tmp/ailab-0.2.3-test
+bash "$REL/0.2.4/install/install.sh" --dry-run                  # on the host, as the user that runs Claude Code
+docker exec "$C" test ! -e /tmp/ailab-0.2.4-test && docker cp "$REL/0.2.4" "$C:/tmp/ailab-0.2.4-test" && \
+  docker exec -it -u "$CUSER" "$C" bash -lc 'bash /tmp/ailab-0.2.4-test/install/install.sh --dry-run'
+docker exec -u 0 "$C" rm -r /tmp/ailab-0.2.4-test
 ```
 
 Both must end with `dry run: stopping before any change`. Where the fbpa sandbox
@@ -136,7 +148,7 @@ test -f "${OLD:?}/plugins/ailab-engineering/.claude-plugin/plugin.json" && \
 test -f "${OLD:?}/plugins/ailab-engineering/.claude-plugin/plugin.json" && mkdir "${REL:?}/0.1.7" && \
   rsync -a --exclude=/.git "$OLD/" "$REL/0.1.7/" && bash "$V" --print-manifest "$REL/0.1.7" > "$REL/0.1.7.manifest"
 diff "$PKG/ailab-engineering-0.1.7-supplied.manifest" "$REL/0.1.7.manifest" && echo "equals the snapshot the 0.2.x work started from"
-cp -p ~/.claude/settings.json ~/.claude/settings.json.pre-0.2.3-$TS 2>/dev/null || true
+cp -p ~/.claude/settings.json ~/.claude/settings.json.pre-0.2.4-$TS 2>/dev/null || true
 ```
 
 A difference in that `diff` is information, not an error: it lists local changes on
@@ -172,12 +184,12 @@ session that is running during the sync could execute a half-copied script.
 
 ```bash
 # every file the update would delete: local files not in the release (they are in the rollback copy)
-rsync -a --delete --checksum --exclude=/.git --dry-run --itemize-changes "${REL:?}/0.2.3/" "${EGM:?}/" | grep '^\*deleting'
+rsync -a --delete --checksum --exclude=/.git --dry-run --itemize-changes "${REL:?}/0.2.4/" "${EGM:?}/" | grep '^\*deleting'
 # update the SAME directory, keeping the checkout's owner, only if the release copy is intact and $EGM is the
 # checkout. Never mv/rename $EGM: the container would keep the old directory.
-grep -q '  plugins/ailab-engineering/.claude-plugin/plugin.json$' "${REL:?}/0.2.3.manifest" && \
-  bash "$V" --print-manifest "$REL/0.2.3" | diff -q "$REL/0.2.3.manifest" - >/dev/null && \
-  test -f "${EGM:?}/plugins/ailab-engineering/.claude-plugin/plugin.json" && rsync -a --chown="$(stat -c %u:%g "$EGM")" --delete --checksum --exclude=/.git "${REL:?}/0.2.3/" "${EGM:?}/" && echo UPDATED
+grep -q '  plugins/ailab-engineering/.claude-plugin/plugin.json$' "${REL:?}/0.2.4.manifest" && \
+  bash "$V" --print-manifest "$REL/0.2.4" | diff -q "$REL/0.2.4.manifest" - >/dev/null && \
+  test -f "${EGM:?}/plugins/ailab-engineering/.claude-plugin/plugin.json" && rsync -a --chown="$(stat -c %u:%g "$EGM")" --delete --checksum --exclude=/.git "${REL:?}/0.2.4/" "${EGM:?}/" && echo UPDATED
 ```
 
 - `--checksum` is required. Without it, rsync skips a file that has the same size and modification time but different contents.
@@ -188,18 +200,18 @@ Then, in every environment where Claude Code runs:
 
 ```bash
 # host, as the user that runs Claude Code
-bash "$EGM/install/install.sh" --expect-version 0.2.3 --with-deny-rules
-bash "$EGM/install/verify-install.sh" --expect-version 0.2.3 --source "$EGM" --reference "$REL/0.2.3"
+bash "$EGM/install/install.sh" --expect-version 0.2.4 --with-deny-rules
+bash "$EGM/install/verify-install.sh" --expect-version 0.2.4 --source "$EGM" --reference "$REL/0.2.4"
 
 # container: the contents it sees, then install and verify as $CUSER
-docker exec -i "$C" bash -s -- --print-manifest "$CPATH" < "$V" | diff "$REL/0.2.3.manifest" - && echo CONTAINER-CONTENTS-0.2.3 && \
-  docker exec -it -u "$CUSER" "$C" bash -lc "bash $CPATH/install/install.sh --expect-version 0.2.3 --with-deny-rules"
-docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.2.3 --source "$CPATH" --skip-contents < "$V"
+docker exec -i "$C" bash -s -- --print-manifest "$CPATH" < "$V" | diff "$REL/0.2.4.manifest" - && echo CONTAINER-CONTENTS-0.2.4 && \
+  docker exec -it -u "$CUSER" "$C" bash -lc "bash $CPATH/install/install.sh --expect-version 0.2.4 --with-deny-rules"
+docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.2.4 --source "$CPATH" --skip-contents < "$V"
 ```
 
 Each `verify-install.sh` must end with `VERIFY-INSTALL: PASS`.
 
-- If the diff is not empty, the container does not see `$EGM`: go back to step 2. The same applies if the container installer refuses with `this tree is version '0.1.7', expected 0.2.3: nothing changed`, or, when the container still sees the 0.1.7 tree, with that tree's own `unknown option: --expect-version`.
+- If the diff is not empty, the container does not see `$EGM`: go back to step 2. The same applies if the container installer refuses with `this tree is version '0.1.7', expected 0.2.4: nothing changed`, or, when the container still sees the 0.1.7 tree, with that tree's own `unknown option: --expect-version`.
 - `install.sh` refuses to change a marketplace that is registered from another directory, and tells you so.
 - In agent-long the installer warns that the fbpa sandbox is unavailable: fbpa then reports BLOCKED there (step 6).
 
@@ -212,11 +224,11 @@ correct. The path stays the same, so the registration stays valid. The `test ! -
 guards stop a second run from nesting directories.
 
 ```bash
-docker exec "$C" test ! -e "$CPATH.0.2.3" && docker cp "$REL/0.2.3" "$C:$CPATH.0.2.3"
-docker exec -i "$C" bash -s -- --print-manifest "$CPATH.0.2.3" < "$V" | diff "$REL/0.2.3.manifest" - && \
-  docker exec -u 0 "$C" sh -c "test ! -e '$CPATH.pre-0.2.3' && mv '$CPATH' '$CPATH.pre-0.2.3' && mv '$CPATH.0.2.3' '$CPATH'" && echo SWAPPED
-docker exec -it -u "$CUSER" "$C" bash -lc "bash $CPATH/install/install.sh --expect-version 0.2.3 --with-deny-rules"
-docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.2.3 --source "$CPATH" --skip-contents < "$V"
+docker exec "$C" test ! -e "$CPATH.0.2.4" && docker cp "$REL/0.2.4" "$C:$CPATH.0.2.4"
+docker exec -i "$C" bash -s -- --print-manifest "$CPATH.0.2.4" < "$V" | diff "$REL/0.2.4.manifest" - && \
+  docker exec -u 0 "$C" sh -c "test ! -e '$CPATH.pre-0.2.4' && mv '$CPATH' '$CPATH.pre-0.2.4' && mv '$CPATH.0.2.4' '$CPATH'" && echo SWAPPED
+docker exec -it -u "$CUSER" "$C" bash -lc "bash $CPATH/install/install.sh --expect-version 0.2.4 --with-deny-rules"
+docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.2.4 --source "$CPATH" --skip-contents < "$V"
 ```
 
 The host `$EGM` is updated as in 5A. A copied tree disappears when the container is
@@ -253,7 +265,7 @@ Read `~/.claude/plugins/data/ailab-engineering-ailab/guard.log` daily for the fi
 
 ## 7. Roll back to 0.1.7
 
-Use the same mechanism: put the 0.1.7 copy back and verify it with the 0.2.3 tools
+Use the same mechanism: put the 0.1.7 copy back and verify it with the 0.2.4 tools
 (0.1.7 has none). Do not uninstall the plugin and do not remove the marketplace. Set
 the variables first; `TS` comes from `$REL/TS`.
 
@@ -271,7 +283,7 @@ docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.1.7 --source "$
 Case B (container copy; the host checkout as in case A):
 
 ```bash
-docker exec -u 0 "$C" sh -c "test -d '$CPATH.pre-0.2.3' && test ! -e '$CPATH.0.2.3-rejected' && mv '$CPATH' '$CPATH.0.2.3-rejected' && mv '$CPATH.pre-0.2.3' '$CPATH'" && echo SWAPPED-BACK
+docker exec -u 0 "$C" sh -c "test -d '$CPATH.pre-0.2.4' && test ! -e '$CPATH.0.2.4-rejected' && mv '$CPATH' '$CPATH.0.2.4-rejected' && mv '$CPATH.pre-0.2.4' '$CPATH'" && echo SWAPPED-BACK
 docker exec -i "$C" bash -s -- --print-manifest "$CPATH" < "$V" | diff "$REL/0.1.7.manifest" - && echo CONTAINER-CONTENTS-0.1.7
 docker exec -i -u "$CUSER" "$C" bash -l -s -- --expect-version 0.1.7 --source "$CPATH" --skip-contents < "$V"
 ```
@@ -280,8 +292,8 @@ Each verify must end with `VERIFY-INSTALL: PASS`.
 
 | Also roll back | How |
 |---|---|
-| Settings | `cp -p ~/.claude/settings.json.pre-0.2.3-$TS ~/.claude/settings.json` (or the `settings.json.bak-*` the installer wrote, also in the container). Optional: the 0.2.x ask rules only add owner prompts |
-| Codex skills | `bash "$REL/0.2.3/codex/install-codex-skills.sh" --uninstall` (removes only the ailab-* skills it created) |
+| Settings | `cp -p ~/.claude/settings.json.pre-0.2.4-$TS ~/.claude/settings.json` (or the `settings.json.bak-*` the installer wrote, also in the container). Optional: the 0.2.x ask rules only add owner prompts |
+| Codex skills | `bash "$REL/0.2.4/codex/install-codex-skills.sh" --uninstall` (removes only the ailab-* skills it created) |
 | A git checkout | the sync never touches `.git`; `git -C "$EGM" status` shows the same state as before the update |
 
 Work package files written by 0.2.x stay readable by 0.1.7: extra header lines and
@@ -298,7 +310,7 @@ test:
 
 ```bash
 bash "$EGM/install/install.sh" --dry-run && claude plugin uninstall --keep-data ailab-engineering@ailab && \
-  bash "$EGM/install/install.sh" --expect-version 0.2.3     # after a rollback: 0.1.7's installer, without --expect-version
+  bash "$EGM/install/install.sh" --expect-version 0.2.4     # after a rollback: 0.1.7's installer, without --expect-version
 ```
 
 If the last command fails, the plugin is not installed and no guard runs. Start no

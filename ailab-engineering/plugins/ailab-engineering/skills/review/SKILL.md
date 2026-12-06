@@ -85,4 +85,5 @@ Finding categories: `${CLAUDE_PLUGIN_ROOT}/shared/finding-categories.md`.
    ```
 
 Never stage, commit, push, open or merge pull requests, publish, deploy or run
-migrations as part of this loop; those stay owner actions.
+migrations as part of this loop; staging and the local commit belong to wp-close,
+the rest stay owner actions.

@@ -227,6 +227,84 @@ load_protected_paths() {
   return 0
 }
 
+# --- Session-owned temporary workspaces (0.2.4) -------------------------------------
+# A session owns these directories and everything below them:
+#   * its plugin scratch          $AILAB_SCRATCH_ROOT/<session-id>
+#   * its Claude Code scratchpad  <tmp>/claude-<uid>/s/<n>/scratchpad (Claude Code 2.1.33x;
+#     <tmp> is /tmp, CLAUDE_CODE_TMPDIR or TMPDIR; <n>: claude_scratchpad_id), or in the
+#     older layout <tmp>/claude-<uid>/<project>/<session-id>/scratchpad
+# Subagents run under their parent's session id and own the same directories. Nothing
+# else is trusted: paths are compared after abs_path (symlinks resolved), so a link out of
+# a workspace leads to a path that is not owned.
+
+# claude_scratchpad_id <session-id> : Claude Code's number for the session scratchpad:
+# the first 8 bytes of sha256(lower-case session id) as an unsigned big-endian integer
+# modulo 10^12, as 12 digits.
+claude_scratchpad_id() {
+  local h="" v M=1000000000000
+  [[ "${1:-}" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then h="$(printf '%s' "${1,,}" | sha256sum)"
+  elif command -v shasum >/dev/null 2>&1; then h="$(printf '%s' "${1,,}" | shasum -a 256)"
+  fi
+  h="${h:0:16}"; [[ "$h" =~ ^[0-9a-f]{16}$ ]] || return 1
+  v=$((16#$h))   # bash wraps above 2^63: add 2^64 mod 10^12 back
+  if (( v < 0 )); then v=$(( (v % M + M + 73709551616) % M )); else v=$(( v % M )); fi
+  printf '%012d' "$v"
+}
+
+# own_temp_init <session-id> [<payload scratchpad_dir>] [<parent session-id>] : sets
+# OWN_TEMP_ROOTS and OWN_TEMP_SIDS. A payload scratchpad_dir counts only when it ends in
+# this session's claude-<uid>/s/<n>/scratchpad. The parent is the session whose tool call
+# started this Claude session (hooks inherit its AILAB_SESSION_ID).
+OWN_TEMP_ROOTS=() OWN_TEMP_SIDS=() OWN_TEMP_BASES=()
+own_temp_init() {
+  local s b n pad="${2:-}" uid="${UID:-$(id -u)}" seen=" "
+  OWN_TEMP_ROOTS=() OWN_TEMP_SIDS=() OWN_TEMP_BASES=()
+  for b in /tmp "${CLAUDE_CODE_TMPDIR:-}" "${TMPDIR:-}"; do
+    [[ "$b" == /* ]] || continue
+    [[ "$b" == /tmp ]] || b="$(realpath -m -- "$b" 2>/dev/null)" || continue
+    b="${b%/}"; [[ -n "$b" && "$seen" != *" $b "* ]] || continue
+    seen+="$b "; OWN_TEMP_BASES+=("$b/claude-$uid")
+  done
+  for s in "${1:-}" "${3:-}"; do
+    [[ "$s" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || continue
+    OWN_TEMP_SIDS+=("$s")
+    [[ "${AILAB_SCRATCH_ROOT%/}" == /?* ]] && OWN_TEMP_ROOTS+=("${AILAB_SCRATCH_ROOT%/}/$s")
+    n="$(claude_scratchpad_id "$s")" || continue
+    for b in "${OWN_TEMP_BASES[@]}"; do OWN_TEMP_ROOTS+=("$b/s/$n/scratchpad"); done
+    if [[ "$s" == "${1:-}" && "$pad" == /*"/claude-$uid/s/$n/scratchpad" && "$pad" != *'/../'* && "$pad" != *'/./'* ]]; then
+      OWN_TEMP_ROOTS+=("$pad")
+    fi
+  done
+  return 0
+}
+
+# own_temp_hook [<session-id>] : own_temp_init for a hook: the payload's session id
+# (unless given) and scratchpad_dir; the parent is AILAB_SESSION_ID in the hook's own
+# environment when it names another session.
+own_temp_hook() {
+  local sid="${1:-}" parent="${AILAB_SESSION_ID:-}"
+  [[ -n "$sid" ]] || sid="$(json_get .session_id)"
+  [[ "$parent" == "$sid" ]] && parent=""
+  own_temp_init "$sid" "$(json_get .scratchpad_dir)" "$parent"
+}
+
+# own_temp_root <abs-path> : prints the session workspace that is the path or holds it.
+own_temp_root() {
+  local p="${1%/}" r b s rest
+  [[ "$p" == /?* ]] || return 1
+  for r in ${OWN_TEMP_ROOTS[@]+"${OWN_TEMP_ROOTS[@]}"}; do path_under "$p" "$r" && { printf '%s' "$r"; return 0; }; done
+  for b in ${OWN_TEMP_BASES[@]+"${OWN_TEMP_BASES[@]}"}; do   # older layout
+    [[ "$p" == "$b/"* ]] || continue
+    rest="${p#"$b/"}"
+    for s in ${OWN_TEMP_SIDS[@]+"${OWN_TEMP_SIDS[@]}"}; do
+      [[ "$rest" =~ ^([^/]+/([^/]+)/scratchpad)(/|$) && "${BASH_REMATCH[2]}" == "$s" ]] && { printf '%s/%s' "$b" "${BASH_REMATCH[1]}"; return 0; }
+    done
+  done
+  return 1
+}
+own_temp() { own_temp_root "$1" >/dev/null; }
+
 # in_scratch <abs-path> : true if the path is inside a designated scratch area
 # (the plugin scratch root or a 'scratch' entry in the config).
 in_scratch() {

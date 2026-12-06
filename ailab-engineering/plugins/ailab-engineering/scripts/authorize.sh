@@ -119,7 +119,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   if [[ "$d" == revoke ]]; then
     rm -f -- "$GF"
     log_event authorize revoke "all grants of this session" ""
-    say "Owner authorizations of this session revoked: push and merge ask again; commit and memory need the owner's word again."
+    say "Owner authorizations of this session revoked: push and merge ask again; commit and memory need the owner's word again (wp-close still commits an active work package locally)."
   else
     grant "$d"
   fi

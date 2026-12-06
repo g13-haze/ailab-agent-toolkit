@@ -15,7 +15,7 @@ Progress: <step or slice n/m> — next: <one concrete action>
 - ...
 ## Forbidden in this WP
 - no production deploy / migration / data deletion unless listed above
-- no mass git staging; stage explicit files only
+- no mass git staging: stage explicit files, or with wp-stage.sh (checked against this scope)
 - no push, pull request, release or package publishing without the owner's word
 - <product-specific prohibitions>
 
@@ -23,7 +23,7 @@ Progress: <step or slice n/m> — next: <one concrete action>
 1. ...
 (known edge cases and traps are criteria too)
 
-## Test ladder (exact commands)
+## Test ladder (exact commands; targeted after each fix, the full regression once before acceptance, then only checks a later change invalidates)
 - targeted: ...
 - regression: ...
 - static/build: ...

@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.2.4 — 2026-12-05 (Autonomous execution: session-owned temp workspaces, verified no-op identity, quoted data, validated work-package staging)
+- Temporary workspaces: one deterministic ownership check (`lib/common.sh` `own_temp*`) used by
+  guard-bash, guard-paths and `scratch.sh clean-path`. A session owns its plugin scratch and
+  Claude Code's scratchpad in the 2.1.33x layout `<tmp>/claude-<uid>/s/<n>/scratchpad` (`<n>`
+  derived from the session id as Claude Code derives it; `<tmp>` is `/tmp`, `CLAUDE_CODE_TMPDIR`
+  or `TMPDIR`) and the older `<tmp>/claude-<uid>/<project>/<sid>/scratchpad`; the hook payload's
+  `scratchpad_dir` counts only when it is one of these. Subagents share the session id; a Claude
+  session started from a tool call also owns its parent's workspaces. Creating, writing and
+  recursively deleting inside them, the workspace directory itself included, and `chmod 777`
+  below the workspace root no longer ask; comparisons follow `..` and existing symlinks, and a
+  symlink made earlier in the same command (`ln -s /srv/x <scratch>/l && rm -rf <scratch>/l/*`,
+  also `/bin/ln`, `ln --sym`, `ln "-s"`, `cp -s/-a/-d/-P`) leaves the shortcut only for deletes
+  that pass through directories existing now as themselves (none once a loop or function started before
+  the delete, with a trap, coproc or process substitution, or when the symlink maker is piped or
+  backgrounded); a brace with `,` or `..` in a delete or `chmod 777`
+  target is not followed; so escapes, parents, another uid
+  and other sessions still ask or are denied as before. (Before: every recursive delete in the
+  new scratchpad layout asked, also for qa-runner and spec-reviewer cleaning their own
+  scratchpad.)
+- Identity variables: assigning `AILAB_PLUGIN_ROOT`, `AILAB_SESSION_ID`, `AILAB_SCRATCH_ROOT`,
+  `AILAB_DATA_DIR`, `AILAB_GUARD_CONFIG` or `CLAUDE_PLUGIN_*` the value they already have (the
+  literal trusted path after resolution, the session id, or the variable itself:
+  `NAME=$NAME`, also double-quoted as in `export "NAME=$NAME"`) runs; so do `echo NAME=$NAME`,
+  `declare -p`, a plain re-`export NAME` and text that only mentions the names. Another
+  identity variable as the value (`AILAB_SESSION_ID=$CLAUDE_CODE_SESSION_ID`), other values,
+  expansions, `+=`, `NAME[i]=`, `read`/`printf -v`/`declare -n`/`declare -x NAME=...`, and
+  `unset`, `env -u` or `export -n` of any of them ask as before. The four agents and the
+  session context say the variables are set and must not be assigned.
+- Quoted data: a quoted string is one argument when nothing in it can run: `;`, `&` and `|`
+  inside it are text when no piece after them starts like a command (a name followed by a
+  space or the end, a path, an assignment, a redirection, a group, a quote or an expansion),
+  so sed/jq/awk programs and regular expressions are data: `sed -E 's/(a|b){1,3}/x/' f` and
+  `jq '{a,b} | .a' f` no longer ask about brace expansion, and the operands after a quoted `;`
+  are read (`sed -i 's/a/b/; s/c/d/' <evidence>` is now denied: deferred item 1 of 0.2.3).
+  The pattern and file arguments of `grep`, `egrep`, `fgrep` and `rg` are data even with a
+  runner elsewhere in the command (as 0.2.3 already did for publishing checks), when grep is
+  the command itself, also after `env -i`, `xargs -0` and assignments; not for a here-string
+  or a string with `$( )`. A string that may run is cut as in 0.2.3: one with a command-like
+  piece (`tmux new 'cd /tmp; rm -rf x'`, `git submodule foreach '...'`, a `git -c alias.x='!...'`,
+  `awk 'BEGIN{system("...")}'`), every string when a shell, interpreter or runner appears in
+  the command, after `-c` or `eval`, in `trap`, with a command substitution, and for comments,
+  `$[`, `${...}`/`$(...)` holding quotes, backticks, `$'...'`, unbalanced quotes and more
+  than 4,000 characters. A brace expansion that builds a command name still asks, also inside
+  parentheses or with escaped characters (`({rm,-rf,x})`). `for` word lists are not commands
+  (`for c in gh git; do command -v $c; done` no longer asks as a `gh` call).
+- Recursive deletes the guard cannot resolve: the guard now follows `export NAME=<literal>`,
+  `cd $NAME` and `$PWD` after a followed `cd`, and a loop variable inside the body of its `for`
+  loop over plain words (`for m in mut1 mut2; do rm -rf "$S/$m"; done`; not after the loop, not
+  for a loop run in a subshell, function or pipeline, not for relative words when the body
+  changes directory, not with `IFS`, a nameref or `CDPATH` in the command). A target it still cannot see
+  (unknown variable, `$(...)`, backticks, globs) gets `UNRESOLVED_DELETE_REDIRECT` (exit 2: the
+  agent rewrites the command with a visible target) instead of an owner prompt that showed the
+  owner no more than the guard saw. Visible targets keep their rules (protected paths deny).
+- Nested Claude: a `claude` argument built from a variable bound to a literal absolute path
+  earlier in the command (`S=<scratch>; claude -p --plugin-dir "$S/probe-plugin" hi`) resolves
+  before the option rules instead of counting as a possible hidden option; any other value (a
+  subcommand such as `plugin`, an option, a glob) and unknown variables still ask.
+- Git inside an approved work package: new `scripts/wp-stage.sh` stages the changes of the
+  active work package after checking each path (a WP of this repository with Status PLANNED,
+  IN PROGRESS or REVIEW, a T3 plan approved, `Repo HEAD at start` in the history; inside
+  `## Scope` (an entry of glob characters alone names nothing), outside `## Out of scope`; no
+  protected path, secret or key name, private key block, conflict marker, nested repository or
+  control character; not a change that predates the WP per `wp-stage.sh baseline`, kept in the
+  git directory; without a baseline only files named one by one). It stages into a copy of the
+  index under git's `index.lock`, checks the staged blobs again for key blocks and conflict
+  markers, and installs the copy only when the difference equals the validated set blob for
+  blob; it reports every path it left out. Modes: explicit paths, `--stdin [-z]` for generated lists (git's C-quoted names
+  are decoded), `--changed`, `--dry-run`. `xargs ... git add`, `git add $(...)`/backticks and
+  `--pathspec-from-file` get `GIT_STAGE_REDIRECT` (exit 2) to it instead of an owner prompt.
+  `wp-close` step 5 stages with it and commits locally (creating `dev/<WP-ID>` on the default
+  branch) unless the owner or project keeps commits; `work-package` records the baseline and
+  sets `Status: IN PROGRESS` when implementation starts. A worktree inside the session's temp
+  workspaces is removed without asking, also by a `./` or `../` path from a followed `cd`. Push,
+  merge, rebase, `branch -D`, stash, `checkout -f` and other worktree removals still ask (grants
+  as before); mass staging, `commit -a`, `clean`,
+  `reset --hard` and force push stay denied, their messages point to wp-stage.sh. The Codex
+  adapter is unchanged (no guards there; it stages only when the owner asks).
+- Evaluation tools: `tests/evals/extract-tool-calls.py` and `tests/evals/replay-guard.sh`
+  (`REPLAY_PLUGIN_ROOT` emulates the installed path) replay recorded tool calls through the
+  guards without running them; `tests/evals/live-smoke.sh` is the bounded owner-run live check
+  (one headless session, 15 minutes, 40 turns, throwaway project; must report no ask).
+- Tests: `tests/run-wp-stage-tests.sh` (work packages of 1, 10, 70 and 200 files, exclusions,
+  refusals, worktrees) joins `run-all.sh`; hook tests and `tests/guard-cases.tsv` cover the new
+  allows, the remaining asks and denies (other sessions, parents, traversal, symlink escapes,
+  other uids), every input of the independent security review and the redirects.
+- Function bodies: `f() { rm -rf <dir>; }; f` and `function f { ...; }` are checked like the
+  commands they hold (0.2.3 did not look inside them). `select` loops are not followed (an
+  invalid reply runs the body with the variable empty); `pushd`/`popd` and a `cd` that may fail
+  stop `$PWD` and relative `chmod 777`/worktree targets from resolving.
+
 ## 0.2.3 — 2026-12-01 (Guard noise reduction: read-only false positives, reliable grants, scratch cleanup, nested Claude smoke tests)
 - guard-bash, read-only commands (guard.log cases): the 0.2.2 view in which the quoted arguments
   of read-only text tools are data is now built by a quote-aware pass (the 0.2.2 sed lost track

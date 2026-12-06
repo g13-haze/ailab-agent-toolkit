@@ -75,8 +75,9 @@ write_receipt() {
 
 # --- clean-path ------------------------------------------------------------------
 # Deletes exact paths below this session's scratch base: the plugin scratch
-# <root>/<session> or this session's Claude Code scratchpad
-# /tmp/claude-<uid>/<project>/<session>/scratchpad. Subdirectories need no
+# <root>/<session> or this session's Claude Code scratchpad (own_temp_root in
+# lib/common.sh: <tmp>/claude-<uid>/s/<n>/scratchpad since Claude Code 2.1.33x,
+# <tmp>/claude-<uid>/<project>/<session>/scratchpad before). Subdirectories need no
 # registration. The session comes from AILAB_SESSION_ID (SessionStart hook)
 # and must equal Claude Code's CLAUDE_CODE_SESSION_ID when both are set.
 # Every path is validated before anything is deleted. Each target is then
@@ -129,7 +130,7 @@ cp_check_base() {
 }
 
 clean_path() {
-  local missing_ok=0 a c p q pb base rel parent name trash tdir t m i j rc=0 uid cwd
+  local missing_ok=0 a c p q pb base rel parent name trash tdir t m i j rc=0 cwd
   local -a args=() tp=() tb=() tid=() tbytes=()
   while (( $# )); do
     case "$1" in
@@ -146,7 +147,8 @@ clean_path() {
   [[ -n "$a" && -n "$c" && "$a" != "$c" ]] && cp_refuse "${args[0]}" "session identity mismatch (AILAB_SESSION_ID '$a', CLAUDE_CODE_SESSION_ID '$c')"
   SID="${a:-$c}"
   [[ "$SID" =~ ^[A-Za-z0-9_-]{1,128}$ && "$SID" != manual ]] || cp_refuse "${args[0]}" "no trusted session identity (AILAB_SESSION_ID or CLAUDE_CODE_SESSION_ID)"
-  pb="$ROOT/$SID"; uid="$(id -u)"; cwd="$(pwd -P)"
+  pb="$ROOT/$SID"; cwd="$(pwd -P)"
+  own_temp_init "$SID"
   # The plugin's own config, wherever AILAB_PLUGIN_ROOT points (read by load_protected_paths).
   # shellcheck disable=SC2034
   AILAB_PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -164,9 +166,9 @@ clean_path() {
       base="$pb"
     elif [[ "$q" == "$ROOT/"* ]]; then
       cp_refuse "$q" "belongs to another session's scratch"
-    elif [[ "$q" =~ ^(/tmp/claude-$uid/[^/]+/$SID/scratchpad)/. ]]; then
-      base="${BASH_REMATCH[1]}"
-    elif [[ "$q" =~ ^/tmp/claude-[0-9]+/[^/]+/[^/]+/scratchpad(/|$) ]]; then
+    elif base="$(own_temp_root "$q")" && [[ "$base" != "$q" && "$base" != "$ROOT/"* ]]; then
+      :   # inside this session's Claude Code scratchpad (lib/common.sh, 0.2.4: also <tmp>/claude-<uid>/s/<n>/scratchpad)
+    elif [[ "$q" =~ /claude-[0-9]+/ && "$q" =~ /scratchpad(/|$) ]]; then
       cp_refuse "$q" "the scratchpad root, or another session's or user's scratchpad"
     else
       cp_refuse "$q" "outside this session's scratch ($pb/... or its Claude Code scratchpad)"

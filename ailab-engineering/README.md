@@ -4,7 +4,7 @@ Engineering harness for A.I. Lab coding agents on example host: rules that used 
 as text in handoff files, turned into mechanisms that act on their own. Claude Code
 is the primary platform; Codex gets the shared rules and adapter skills.
 
-Plugin `ailab-engineering` **0.2.3** in the marketplace `ailab`. Needs Claude Code
+Plugin `ailab-engineering` **0.2.4** in the marketplace `ailab`. Needs Claude Code
 **2.1.295+** (`onFailure: block` on the guard hooks). `bash tests/run-all.sh` runs
 every suite (hook tests under jq, node and python3, including the guard decision
 cases in `tests/guard-cases.tsv`, which are data and never executed; intel, contract, Codex and
@@ -70,8 +70,8 @@ same way. In short:
 
 ```bash
 bash install/install.sh --dry-run                                   # prerequisites, all tests, plugin validation; changes nothing
-bash install/install.sh --expect-version 0.2.1 --with-deny-rules    # in every environment where Claude Code runs (host user, agent-long)
-bash install/verify-install.sh --expect-version 0.2.1 --reference <pristine release dir>   # PASS / FAIL / NOT VERIFIED
+bash install/install.sh --expect-version 0.2.4 --with-deny-rules    # in every environment where Claude Code runs (host user, agent-long)
+bash install/verify-install.sh --expect-version 0.2.4 --reference <pristine release dir>   # PASS / FAIL / NOT VERIFIED
 bash install/init-project.sh /srv/agents/projects/<repo> --dry-run  # then without --dry-run; never overwrites
 bash codex/install-codex-skills.sh --dry-run                        # optional, for the user that runs Codex
 ```
@@ -130,6 +130,25 @@ URL at that moment. The hook confirms or rejects each line in the conversation.
   and commands that also switch branches or change config or remotes still ask.
 - `commit`, `memory`: the agent is told not to ask again (commits are never hook-gated;
   `wp-close` writes the project-memory checkpoint without a second approval).
+- Work packages (0.2.4): a work package the owner started is the authorization for the
+  routine local git steps of its scope, without a grant line: `wp-close` stages its
+  changes with `scripts/wp-stage.sh` and commits them locally (on a development branch
+  when the repository is on its default branch). `wp-stage.sh` checks every path before
+  anything is staged: the active work package of this repository (Status PLANNED, IN
+  PROGRESS or REVIEW; a T3 plan approved; its `Repo HEAD at start` in the history),
+  inside its `## Scope` and outside `## Out of scope`, no protected path, secret or key
+  file, private key block or conflict marker, and not a change that was already there
+  when the work package started (`wp-stage.sh baseline`, recorded by the work-package
+  skill in the git directory; without a baseline only files named one by one). It stages
+  into a copy of the index, checks the staged blobs again, and replaces the index only
+  when the staged set equals the validated set, blob for blob; what it leaves out it
+  names. The scope is the work package's own text: the owner approves it for T3, the
+  agent writes it for T1/T2, as before. A generated list
+  (`... | xargs git add`, `git add $(...)`, `--pathspec-from-file`) is redirected to it
+  (`GIT_STAGE_REDIRECT`, no owner prompt). Push, merge, rebase, force-deleting a branch,
+  stash, `checkout -f` and removing a worktree outside the session's scratch still follow
+  the rules above; mass staging, `commit -a`, `clean`, `reset --hard` and force push stay
+  denied.
 - `nested-claude` (alone it needs no repository and takes no settings): bounded smoke
   tests that start Claude from a tool call run without asking, in the form
   `timeout <1s..60m> claude -p [--resume|-r|--session-id <id>] [<prompt>]` where every id
@@ -165,6 +184,54 @@ URL at that moment. The hook confirms or rejects each line in the conversation.
   those of a session it resumed. Only a hash of the push URL is stored.
 
 ## Honest limitations
+- Temporary workspaces (0.2.4). A session, its subagents and a Claude session started
+  from one of its tool calls own two directories: the plugin scratch
+  `$AILAB_SCRATCH_ROOT/<session id>` and Claude Code's scratchpad
+  `<tmp>/claude-<uid>/s/<n>/scratchpad` (2.1.33x; `<n>` is derived from the session id as
+  Claude Code derives it, `<tmp>` is `/tmp`, `CLAUDE_CODE_TMPDIR` or `TMPDIR` of the hook;
+  the older layout `<tmp>/claude-<uid>/<project>/<session id>/scratchpad` too). Creating,
+  writing and deleting inside them, also the directory itself, and `chmod 777` below the
+  directory need no confirmation. Paths are compared after symlinks and `..` are
+  resolved, and a symlink made earlier in the same command turns this off for the
+  deletes after it; the parents, another uid and other sessions' directories are not
+  owned. `scratch.sh clean-path` still accepts only
+  the session's own directories below their roots. The derivation follows Claude Code
+  2.1.337; a later change of the layout makes scratchpad deletes ask again until it is
+  added.
+- Identity variables (0.2.4): assigning `AILAB_PLUGIN_ROOT`, `AILAB_SESSION_ID`,
+  `AILAB_SCRATCH_ROOT`, `AILAB_DATA_DIR`, `AILAB_GUARD_CONFIG` or `CLAUDE_PLUGIN_*` the
+  value they already have (a literal path that resolves to it, the session id, or the
+  variable itself, `NAME=$NAME`, also as `"NAME=$NAME"`) runs, and so do
+  `echo NAME=$NAME`, `declare -p NAME`, a plain re-`export NAME` and text that only
+  mentions the names. Another identity variable as the value, any other value, `+=`,
+  `NAME[i]=`, an expansion, `read`/`printf -v`/`declare -n`/`for` binding, and `unset`,
+  `env -u` or `export -n` of any of them ask as before.
+- Recursive deletes whose target the guard cannot see (0.2.4): `rm -rf "$X"` with `X`
+  unknown, `$(...)`, backticks or globs in the target no longer ask the owner, who sees
+  no more than the guard; the guard answers `UNRESOLVED_DELETE_REDIRECT` and the agent
+  rewrites the command with a visible target, which then gets the normal rules. The
+  guard follows a variable bound to a literal earlier in the same command (also
+  `export NAME=...` and `cd $NAME`), `$PWD` after the `cd` it followed, and a loop
+  variable inside the body of its `for` loop over plain words (not after the loop, not
+  for a loop in a subshell, function or pipeline, not for relative words when the body
+  changes directory, not with `IFS`, a nameref or `CDPATH` in the command).
+- Quoted text (0.2.4): `;`, `&` and `|` inside a quoted string are text when no piece
+  after them starts like a command (a name followed by a space, a path, an assignment, a
+  redirection, a group, a quote or an expansion), so the operands after it are read
+  (`sed -i 's/a/b/; s/c/d/' <evidence file>` is denied; deferred item 1 of 0.2.3) and
+  quoted programs and patterns are no commands (`sed -E 's/(a|b){1,3}/x/' f` and
+  `jq '{a,b} | .a' f` no longer ask about brace expansion). The arguments of `grep`,
+  `egrep`, `fgrep` and `rg` are data even with a runner elsewhere in the command, when
+  grep is the command itself (also after `env -i`, `xargs -0`, assignments or `if`/`do`);
+  not in a here-string or with `$( )` in the string. A string that may run is cut as in
+  0.2.3: one with a command-like piece (`tmux new 'cd /tmp; rm -rf x'`,
+  `git submodule foreach '...'`, `awk 'BEGIN{system("...")}'`), every string when a
+  shell, interpreter or other runner appears anywhere in the command (also `| \bash` or
+  `eval` in a loop), and for comments, `$[`, `${...}`/`$(...)` holding quotes, backticks,
+  `$'...'` and more than 4,000 characters. Prose with a `;` before a command word (a PR
+  body "Fixes; rm -rf ...") is cut too. The programs of
+  `awk` and `sed` stay visible to the git rules (they can run commands), so
+  `awk '/xargs git add/' f` is still redirected.
 - The guard parses commands; it is not a sandbox. It stops the common, accidental,
   expensive mistakes; a deliberately obfuscated command can pass: a command name or
   path built from a variable or split quotes (`G=gh; $G pr merge`, `g\h`,
@@ -311,11 +378,11 @@ URL at that moment. The hook confirms or rejects each line in the conversation.
   write files), not on a worktree: a worktree starts from the default branch and
   would miss uncommitted changes.
 
-## Deferred security improvements (known, not in 0.2.3)
-Found by the 0.2.3 reviews and confirmed with `tests/run-guard-cases.sh`; items 1 to 5
-behave as in 0.2.2. They are plainly written or lightly crafted commands, not the
+## Deferred security improvements (known, not in 0.2.4)
+Found by the 0.2.3 reviews and confirmed with `tests/run-guard-cases.sh`; items 2 to 5
+behave as in 0.2.2, item 1 is fixed in 0.2.4 (kept for reference). They are plainly written or lightly crafted commands, not the
 deliberate obfuscation listed above.
-1. Operands after a quoted `;`, `&` or `|` are not read (first candidate for 0.2.4):
+1. (Fixed in 0.2.4.) Operands after a quoted `;`, `&` or `|` were not read:
    `sed -i 's/a/b/; s/c/d/' <file>` and `rm -rf "a;b" <dir>` are not checked against
    protected paths or the settings-file rule.
 2. Text piped into a runner through a wrapper or an escaped name stays data:
@@ -336,6 +403,34 @@ deliberate obfuscation listed above.
    0.2.3, as the price of the stricter views: a granted nested run whose prompt holds
    `;`, `&` or `|` before an option, and quoted publish names in a command that also
    pipes into a runner (outside grep/rg patterns).
+8. Found in the 0.2.4 audit, as in 0.2.3: a command at the start of a command
+   substitution is not checked (`echo $(rm -rf <dir>)`, `X=$(rm -rf <dir>)`; with a
+   separator before it, `"$(cd /; rm -rf <dir>)"`, it is). Closing it changes how every
+   command is split into segments; it needs its own work package.
+9. As in 0.2.3: literal relative deletes in a loop that changes directory
+   (`for d in a b; do cd $d && rm -rf build; cd ..; done`) or after `cd "$UNKNOWN"`;
+   `git commit -m x .` and `git commit -m x -- .` (a pathspec commit takes every change
+   below it), `git add ..`, `X=.; git add "$X"`, `git ls-files -m | git update-index
+   --add --stdin`; a command name from a loop variable (`for c in gh; do $c pr merge 1;
+   done`).
+10. Conservative asks and redirects that remain in 0.2.4 (no ownership or effect proof
+    the guard can make cheaply): `git checkout -f`, `git checkout-index -f` and
+    `git stash` also in a scratch repository (`core.worktree` and the shared refs of a
+    linked worktree can reach the real repository); `git worktree remove` of a computed
+    path, or of a relative path in a command with loops or blocks (name it by an
+    absolute path); `rm -rf "$P/x"` after `P=$(mktemp -d ...)` is redirected until it is
+    written `"${P:?}/x"`; recursive deletes in `/dev/shm` or another shared temporary
+    directory; `claude -p "$S/prompt text"` (a resolved word with a space).
+11. Known, not changed in 0.2.4 (as in 0.2.3 or not confirmed by a review): a plain variable
+    rebound through a quoted name (`W=<scratch>/x; printf -v "W" %s <dir>; rm -rf "$W"`); a
+    symlink put in place by `git clone`/`checkout`, `tar`, `unzip`, `rsync`, `mv`, `cp -r` or
+    an interpreter earlier in the same command before a delete through it inside a temporary
+    workspace; an existing directory replaced by a symlink earlier in the same command
+    (`rm -rf <scratch>/d && ln -s <dir> <scratch>/d && rm -rf <scratch>/d/x`); glued
+    redirections in front of `git`/`gh` (`git>/dev/null push`).
+    Also as in 0.2.3: a quoted or escaped command name inside a string another program runs
+    (`tmux new -d 'true; rm"" -rf <dir>'`, `r\m`), and a literal relative delete after
+    `pushd`/`popd` (`cd <dir>; pushd .; cd <scratch>; popd; rm -rf data`).
 
 ## Plugin data
 `~/.claude/plugins/data/ailab-engineering-ailab/`: `guard.log` (decisions, commands

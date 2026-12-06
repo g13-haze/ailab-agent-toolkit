@@ -12,8 +12,9 @@
   the work tree would change the snapshot the reviewers are checking.
 
 ## Rounds and limits
-- Round 1 is the first review of the implementation. Each re-review after fixes is
-  another round and covers only the changes since the reviewed snapshot.
+- Review depth follows the risk tier. Round 1 is the first review of the implementation.
+  Each re-review after fixes is another round and covers only the changes since the reviewed snapshot:
+  targeted verification of the confirmed findings and their fixes, not a new full review.
 - Rounds so far = the larger of the WP Log `review round` lines and the number of
   engineering review reports (`review-*.md`) in the evidence directory, so a refused
   Log write or a new session cannot reset the count.
@@ -61,5 +62,5 @@ the refusal.
 
 ## Never part of a review loop
 Staging, committing, pushing, opening or merging pull requests, publishing,
-deploying, migrations, or changing files outside the WP scope. These stay owner
-actions exactly as before.
+deploying, migrations, or changing files outside the WP scope. Staging and a local
+commit of the WP scope belong to `wp-close`; the rest stay owner actions as before.

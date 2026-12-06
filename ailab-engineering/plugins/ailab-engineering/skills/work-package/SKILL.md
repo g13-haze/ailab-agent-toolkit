@@ -3,7 +3,7 @@ name: work-package
 description: Start a bounded A.I. Lab work package - writes .claude/wp/<ID>.md with goal, scope, forbidden operations, risk tier, type, size, acceptance criteria, plan with checks, test ladder and rollback, marks it active, gathers proportionate context, then plans. Use at the start of any implementation task.
 argument-hint: <WP-ID> <goal in one sentence>
 disable-model-invocation: true
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/skill-context.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/scratch.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh impact *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh history *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh signals *)
+allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/skill-context.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/scratch.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/wp-stage.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh impact *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh history *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh signals *)
 ---
 
 # Start work package `$0`
@@ -48,7 +48,8 @@ The engineering behaviour rules above apply to every step of this work package.
 
 4. **Activate it:** write the id to `.claude/wp/ACTIVE` (single line: `$0`).
    Ensure `.claude/wp/ACTIVE` is listed in `.gitignore` (add the line only if
-   missing; do not stage anything).
+   missing; do not stage anything). Record which files were already changed:
+   `${CLAUDE_PLUGIN_ROOT}/scripts/wp-stage.sh baseline` (wp-close never stages them).
 
 5. **Scratch:** create the task scratch directory with
    `${CLAUDE_PLUGIN_ROOT}/scripts/scratch.sh new wp-$0` and use it for every
@@ -82,7 +83,9 @@ The engineering behaviour rules above apply to every step of this work package.
    for example:
    `/goal every acceptance criterion in .claude/wp/$0.md is shown met by command output in this conversation, the targeted and regression tests pass, git status shows changes only inside the WP scope; stop and report when the review loop stops without PASS (round limit or owner decision), or stop after 25 turns`
 
-9. **Implementation and checkpoints.** Follow the plan; run each step's check before
+9. **Implementation and checkpoints.** Set `Status: IN PROGRESS` in the WP file when
+   implementation starts (T3: only after the owner approved the plan; `wp-stage.sh`
+   stages only for an open work package). Follow the plan; run each step's check before
    the next step. After each step or slice update the `Progress:` line and append one
    Log line (`- <date> step/slice n/m done: <check result>`); a bug fix logs the
    failing reproduction before the fix. Size M/L: finish and verify one slice before

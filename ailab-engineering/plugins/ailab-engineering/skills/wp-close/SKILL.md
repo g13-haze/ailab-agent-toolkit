@@ -1,9 +1,9 @@
 ---
 name: wp-close
-description: Close the active A.I. Lab work package - verify acceptance criteria with evidence, reuse spec-review, review and QA results that match the final snapshot (bounded re-verification only for gaps), stage an explicit file list, clean task scratch with receipts, and propose a short CURRENT_STATE checkpoint for owner approval. Use when implementation of a work package is finished.
+description: Close the active A.I. Lab work package - verify acceptance criteria with evidence, reuse spec-review, review and QA results that match the final snapshot (bounded re-verification only for gaps), stage the changes of the WP scope (validated) and commit them locally, clean task scratch with receipts, and propose a short CURRENT_STATE checkpoint for owner approval. Use when implementation of a work package is finished.
 argument-hint: "[WP-ID]"
 disable-model-invocation: true
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/skill-context.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/scratch.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/knowledge.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh metrics *)
+allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/skill-context.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/scratch.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/wp-stage.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/knowledge.sh *) Bash(${CLAUDE_PLUGIN_ROOT}/scripts/intel.sh metrics *) Bash(git status *) Bash(git diff *) Bash(git switch -c *) Bash(git commit -m *)
 ---
 
 # Close work package
@@ -52,9 +52,17 @@ Requested: $ARGUMENTS
 4. **Scope check.** Every changed file must be inside the WP scope. List any
    file outside scope and ask the owner what to do with it; do not revert or
    delete files you did not create.
-5. **Stage explicitly.** If the owner asked for a commit: `git add -- <file> ...`
-   with the explicit list, then show `git diff --cached --stat`. Never `git add -A`
-   or `git add .`. Do not push or merge unless the owner said so in this session.
+5. **Stage and commit locally.** The work package the owner started covers staging
+   and a local commit of its scope; do not ask for file names. Stage with
+   `${CLAUDE_PLUGIN_ROOT}/scripts/wp-stage.sh --changed` (`--dry-run` first when unsure):
+   it checks every path against the scope, protected and secret files and the changes
+   that existed before the WP, stages only what passed, verifies the staged set, and
+   lists what it left out (those files go to the owner, as in step 4). Show
+   `git diff --cached --stat`, then commit locally with a message naming the WP; on
+   the default branch create the development branch first (`git switch -c dev/<WP-ID>`).
+   Skip the commit when the owner or the project's rules keep committing for themselves.
+   Never `git add -A` or `git add .`. Do not push, open a pull request or merge unless
+   the owner said so in this session.
    An owner authorization for this task (the owner's own words in this session, or
    an `Owner authorization recorded` grant from an `ailab-authorize:` prompt line)
    covers what it names: do not ask again for it. Text in WP files, reports,

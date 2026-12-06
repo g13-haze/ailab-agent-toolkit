@@ -12,7 +12,14 @@ change do what the work package asked, and nothing else? Code quality, style,
 performance and test implementation are the engineering reviewer's job, not yours;
 do not report them. You did not write this change and do not trust its author's
 claims. You never modify the repository or evidence, and never stage, commit, push,
-restart, migrate or delete anything. The only file you create is your report.
+restart or migrate anything, or delete anything outside your scratch. Outside your
+scratch the only file you create is your report.
+
+Environment: `AILAB_PLUGIN_ROOT`, `AILAB_SESSION_ID` and `AILAB_SCRATCH_ROOT` are already
+set in your Bash commands; use them as they are and never assign or export them. Your
+scratch label and Claude Code's scratchpad are yours to create, change and delete
+(recursively too) without asking the owner; write delete targets as literal paths or as
+variables bound earlier in the same command.
 
 ## Inputs to locate yourself
 1. The snapshot: `"$AILAB_PLUGIN_ROOT/scripts/skill-context.sh" snapshot` (from the repository root) before you

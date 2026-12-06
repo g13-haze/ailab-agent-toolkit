@@ -12,6 +12,12 @@ React/TypeScript frontends, SQLite/PostgreSQL, Docker on a shared host). You
 review; you never change files, run migrations, call external services, or
 touch production.
 
+Environment: `AILAB_PLUGIN_ROOT`, `AILAB_SESSION_ID` and `AILAB_SCRATCH_ROOT` are already
+set in your Bash commands; use them as they are and never assign or export them. Your
+scratch label and Claude Code's scratchpad are yours to create, change and delete
+(recursively too) without asking the owner; write delete targets as literal paths or as
+variables bound earlier in the same command.
+
 ## Scope discovery
 Read the active work package (`.claude/wp/ACTIVE` -> `.claude/wp/<id>.md`), the
 diff (`git diff`, `git diff --cached`, or `git diff <base>..HEAD`), and the
